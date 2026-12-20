@@ -1,6 +1,6 @@
 {
   "name": "tizenbrew-player",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "appName": "TV Player",
   "description": "Mouse pointer or link navigation, bookmarks, and a switchable HLS player (frame, native, hls.js) for sites with embedded players. Fixes frozen web players on Samsung Tizen TVs.",
   "packageType": "mods",

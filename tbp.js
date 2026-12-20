@@ -16,7 +16,7 @@
 (function () {
   'use strict';
 
-  var TBP_VERSION = '0.3.0';
+  var TBP_VERSION = '0.4.0';
   var G = window;
   var D = document;
 
@@ -45,6 +45,12 @@
     fallbackMs: 20000,   // an error this soon after an engine start triggers the auto fallback
     hlsUrl: 'https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js',
     mseStallMs: 4000,    // hls.js: playhead not moving this long with buffered data = "MSE stall"
+    stallStepMs: 4000,   // playhead stuck this long with readyState < 3 (while playing) = real stall: step the quality down
+    bufStallN: 3,        // this many hls.js bufferStalledError events ...
+    bufStallWinMs: 30000, // ... within this window also step the quality down
+    finishedSec: 120,    // within this many seconds of the end an episode counts as finished: no resume point
+    resumePromptMs: 5000, // "Resume from ...? OK / Back = start over" stays this long (resume is the default)
+    smoothMs: 60000,     // a level that played this long without a stall counts as smooth (remembered per host)
     frameAckMs: 3000,    // the frame engine must be acknowledged by the iframe within this time
     frameStatusMs: 1000, // the frame player reports its state to the top frame this often
     frameDeadMs: 9000,   // no frame status for this long = the frame engine died
@@ -143,6 +149,23 @@
       return u.hostname.replace(/^www\./, '') + '/' + segs.join('/');
     } catch (e) {
       return String(url).split(/[?#]/)[0];
+    }
+  }
+
+  // Resume-position key: the same for every quality, engine and frame of an episode. The quality segment, the
+  // token and everything after /hls/ are dropped, so both .../hls/1080/<token>/index.m3u8 and the master
+  // .../hls/<token>/index.m3u8 give  ashdi.vip/video20/3/new/s_3_ep_3_301577
+  function posKey(url) {
+    try {
+      var u = new URL(url);
+      var segs = u.pathname.split('/').filter(function (s) { return s && !isTokenSeg(s); });
+      var i = segs.indexOf('hls');
+      if (i > 0) segs = segs.slice(0, i);
+      segs = segs.filter(function (s) { return !/^(?:2160|1440|1080|720|480|360|240)p?$/i.test(s); });
+      if (!segs.length) return streamKey(url);
+      return u.hostname.replace(/^www\./, '') + '/' + segs.join('/');
+    } catch (e) {
+      return streamKey(url);
     }
   }
 
@@ -697,14 +720,14 @@
       var fr = D.querySelectorAll('iframe[src]');
       for (var i = 0; i < fr.length; i++) {
         var src = abs(fr[i].getAttribute('src'));
-        if (!src || !/^https?:/.test(src) || S.iframeFetched[src]) continue;
+        if (!src || !/^https?:/.test(src) || S.iframeFetched[src] || src === STORE_URL) continue;
         var injected = false, org = new URL(src).origin;
         for (var id in S.frames) {
           if (id !== DOC_ID && abs(S.frames[id].href) && new URL(S.frames[id].href).origin === org) { injected = true; break; }
         }
         if (injected) continue;
         S.iframeFetched[src] = 1;
-        log('iframe not injected, fetching', src);
+        log('info: iframe ' + src + ' has not reported yet, trying a top-frame fetch (CORS may refuse it)');
         fetchIframeDoc(src);
       }
     } catch (e) { err('checkIframes', e); }
@@ -725,7 +748,7 @@
         ctxDoc = null;
         seenUrls = savedSeen; seenLists = savedLists;
       }
-    }, function (e) { log('iframe fetch blocked', src, String(e)); });
+    }, function (e) { log('info: top-frame fetch of ' + src + ' refused (' + String(e) + '): expected for a cross-origin iframe, its own injected copy of the script reports the stream'); });
   }
 
   // ---------------------------------------------------------------------
@@ -785,9 +808,24 @@
     })).then(function (r) { return r.filter(Boolean); });
   }
 
-  function variantHeight(v) {
-    return v.h || +((/\/hls\/(\d{3,4})\//.exec(v.url) || [0, 0])[1]) || 0;
+  // Nominal "p" class of a stream: 1920x800 is "1080p", 854x356 is "480p" (letterboxed films are cropped, so the
+  // plain height under-reports). An ashdi-style .../hls/<p>/... path wins; otherwise the larger of the width and
+  // height classes.
+  var P_BY_W = [[3600, 2160], [2400, 1440], [1800, 1080], [1200, 720], [800, 480], [600, 360], [400, 240], [1, 144]];
+  var P_BY_H = [[2000, 2160], [1300, 1440], [1000, 1080], [700, 720], [460, 480], [340, 360], [220, 240], [1, 144]];
+  function nominalP(w, h, url) {
+    var m = url ? /\/hls\/(\d{3,4})\//.exec(url) : null, best = 0, i;
+    if (m) return +m[1];
+    for (i = 0; i < P_BY_W.length; i++) if (w >= P_BY_W[i][0]) { best = P_BY_W[i][1]; break; }
+    for (i = 0; i < P_BY_H.length; i++) if (h >= P_BY_H[i][0]) { best = Math.max(best, P_BY_H[i][1]); break; }
+    return best;
   }
+
+  function variantHeight(v) {
+    return nominalP(v.w || 0, v.h || 0, v.url);
+  }
+
+  function fmtMbps(bw) { return bw > 1000 ? (bw / 1e6).toFixed(1) + ' Mbps' : ''; }
 
   function variantLabel(v) {
     var h = variantHeight(v);
@@ -820,7 +858,7 @@
         var audio = vs.some(function (v) { return v.audio; }) && !nProbed;
         if (audio) return { url: url, master: url, variants: [], isMaster: true, note: 'separate audio groups: playing master (engine picks quality)' };
         vs.push({ url: url, bw: 0, w: 0, h: 0, label: 'master (engine picks)', master: true });
-        return { url: best.url, master: url, variants: vs, isMaster: true, note: (vs.length - 1) + ' variants' + (nProbed ? ', ' + nProbed + ' probed' : '') };
+        return { url: best.url, master: url, variants: vs, isMaster: true, nProbed: nProbed, note: (vs.length - 1) + ' variants' + (nProbed ? ', ' + nProbed + ' probed' : '') };
       });
     }, function (e) {
       return { url: url, master: url, variants: [], isMaster: null, note: 'master fetch failed: ' + (e && e.message ? e.message : e) };
@@ -861,7 +899,7 @@
     '.ov.av video{display:none}',
     // frame engine: the player runs inside the iframe, this overlay only shows status messages over it
     '.ov.fr{background:transparent;pointer-events:none}',
-    '.ov.fr video,.ov.fr .osd,.ov.fr .spin,.ov.fr .list{display:none!important}',
+    '.ov.fr video,.ov.fr .osd,.ov.fr .spin,.ov.fr .list,.ov.fr .pi,.ov.fr .rp{display:none!important}',
     '.osd{position:absolute;left:0;width:100%;padding:0 4%;transition:opacity .2s;pointer-events:none}',
     '.osd.hide{opacity:0}',
     '.top{top:0;padding-top:2.5%;padding-bottom:3%;background:linear-gradient(rgba(0,0,0,.85),rgba(0,0,0,0))}',
@@ -878,6 +916,9 @@
     '.fill{position:absolute;left:0;top:0;height:100%;background:#ffb300;width:0}',
     '.row{display:flex;justify-content:space-between;font-size:28px;margin-top:10px;text-shadow:0 2px 6px #000}',
     '.keys{font-size:18px;color:#aaa;margin-top:8px}',
+    '.pi{position:absolute;left:50%;top:50%;width:170px;height:170px;margin:-85px 0 0 -85px;border-radius:50%;background:rgba(0,0,0,.6);border:4px solid rgba(255,255,255,.85);display:none;align-items:center;justify-content:center;pointer-events:none}',
+    '.pi svg{width:90px;height:90px;display:block}',
+    '.rp{position:absolute;left:50%;bottom:22%;transform:translateX(-50%);background:rgba(18,18,18,.94);color:#fff;border:3px solid #ffb300;border-radius:14px;padding:14px 30px;font-size:30px;line-height:1.3;text-align:center;white-space:nowrap;display:none}',
     '.spin{position:absolute;left:50%;top:50%;width:90px;height:90px;margin:-45px 0 0 -45px;border:10px solid rgba(255,255,255,.25);border-top-color:#ffb300;border-radius:50%;animation:s 1s linear infinite;display:none}',
     '@keyframes s{to{transform:rotate(360deg)}}',
     '.msg{position:absolute;left:8%;right:8%;top:50%;transform:translateY(-50%);background:rgba(0,0,0,.88);border:3px solid #ff5252;border-radius:12px;padding:22px 28px;font-size:26px;line-height:1.4;word-break:break-all;display:none}',
@@ -957,13 +998,16 @@
   // ---------------------------------------------------------------------
   var OV = null;
 
+  var PI_PAUSE = '<svg viewBox="0 0 24 24"><rect x="5" y="3" width="5" height="18" rx="1" fill="#fff"/><rect x="14" y="3" width="5" height="18" rx="1" fill="#fff"/></svg>';
+  var PI_PLAY = '<svg viewBox="0 0 24 24"><path d="M7 3 L21 12 L7 21 Z" fill="#fff"/></svg>';
+
   var OV_HTML = '<div class="ov">' +
     '<video playsinline></video>' +
     '<div class="osd top"><div class="title"></div><div class="sub"></div><div class="chips"><span class="chip ce"></span><span class="chip cq"></span></div></div>' +
     '<div class="osd bot"><div class="barw"><div class="mkl"></div><div class="bar"><div class="buf"></div><div class="fill"></div></div><div class="mk"></div></div>' +
     '<div class="row"><span class="pos"></span><span class="state"></span><span class="dur"></span></div>' +
     '<div class="keys">OK play/pause  |  Left/Right scrub, OK seek  |  Up/Down 5min  |  Green quality  |  Yellow engine  |  Blue episodes  |  Red debug  |  Back close</div></div>' +
-    '<div class="spin"></div><div class="msg"></div>' +
+    '<div class="pi"></div><div class="spin"></div><div class="rp"></div><div class="msg"></div>' +
     '<div class="list"><div class="lh"></div><div class="lb"></div></div></div>';
 
   function exitPageFullscreen() {
@@ -1004,14 +1048,14 @@
     var v = ovEl.querySelector('video');
     OV = {
       item: it, el: ovEl, v: v, vid: v, leaf: null, token: 0,
-      cur: null,            // { url (page stream), master, title, key, chosen, variants, vIdx, tried }
+      cur: null,            // { url (page stream), master, title, key, chosen, resolved, lvl, nProbed, variants, vIdx, tried }
       osdUntil: Date.now() + CFG.osdMs,
       pendingSeek: null, seekTimer: null, repeat: 0,
       list: null, root: null, listOpen: false, nav: null,
       lastT: -1, lastTAt: Date.now(), lastSave: 0, stuck: false,
       timer: null, resumeAt: 0, resumeKey: null,
       engine: null, engCursor: null, engTok: 0, engStart: 0, engNote: '', auto: true, manual: false,
-      played: false, moved: 0, confirmed: false, hls: null, av: null, fp: null, hlsRecovered: false, lastFail: '', scrub: null
+      played: false, moved: 0, confirmed: false, hls: null, hl: null, sw: null, flashTok: 0, userPause: false, wasPaused: false, playIconUntil: 0, piMode: '', lastKey: null, resumeFromStore: false, resumeRecAt: 0, resumePrompt: null, av: null, fp: null, hlsRecovered: false, lastFail: '', scrub: null
     };
     ovEl.querySelector('.barw').addEventListener('click', barClick, false);
     ownVideo = v;
@@ -1053,7 +1097,7 @@
   function closePlayer() {
     if (!OV) return;
     var info = null;
-    if (FP) { try { info = { key: OV.cur && OV.cur.key, t: OV.v.currentTime, d: OV.v.duration }; } catch (e) {} }
+    if (FP) { try { info = { key: OV.cur && OV.cur.key, t: OV.v.currentTime, d: OV.v.duration, played: !!OV.played && !(OV.resumeAt > 0) && !(OV.cur && OV.cur.cleared), title: OV.cur && OV.cur.title }; } catch (e) {} }
     try { savePos(true); } catch (e) {}
     var o = OV;
     stopEngine();
@@ -1370,20 +1414,151 @@
     return HLS.promise;
   }
 
-  // hls.js settings tuned for the TV (small buffers, worker on).
+  // hls.js settings tuned for the TV (small buffers, worker on). The player is not sized to the picture
+  // (capLevelToPlayerSize off) and Auto mode assumes a fast link at the start instead of hls.js' 500 kbit/s guess,
+  // which parked ABR on the lowest level. A fixed level (the default) is forced in hlInit() and disables ABR.
   function hlsConfig() {
-    return { enableWorker: true, maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 30, startLevel: -1 };
+    return {
+      enableWorker: true, maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 30, startLevel: -1,
+      capLevelToPlayerSize: false, abrEwmaDefaultEstimate: 5e6, abrEwmaDefaultEstimateMax: 2e7
+    };
   }
 
-  // Index of the level for the quality setting, for a master playlist played as is (levels ascend by bitrate).
-  function hlsPickLevel(levels) {
-    var q = FP ? FP.quality : SETTINGS.quality;
-    if (!levels || !levels.length || q === 'master') return -1;
-    var want = parseInt(q, 10), best = levels.length - 1;
-    if (!want) return best;
-    var idx = -1;
-    for (var i = 0; i < levels.length; i++) if (levels[i].height && levels[i].height <= want) idx = i;
-    return idx >= 0 ? idx : 0;
+  // ---- quality: levels, default, per-host memory ----------------------------------------------------
+  // The default is the highest level ("best"), a fixed level or Auto ("master"); stored in SETTINGS.quality
+  // (the frame player gets it from the top frame and reports changes back).
+  function curQualitySetting() { return FP ? FP.quality : SETTINGS.quality; }
+
+  // Remembered per stream host: the highest level (nominal p) that is known to play without stalls. Only
+  // consulted for the "best" default. Set when a stall made us step down, raised after 60 s of smooth playback.
+  function lvlHost() {
+    var h = '';
+    try { h = new URL(OV && OV.cur ? OV.cur.url : loc.href).hostname; } catch (e) {}
+    return h || loc.hostname;
+  }
+  function capGet() { var c = lsGet('lvl', {})[lvlHost()]; return c > 0 ? +c : 0; }
+  function capSet(p) {
+    var m = lsGet('lvl', {});
+    if (p > 0) m[lvlHost()] = p; else delete m[lvlHost()];
+    lsSet('lvl', m);
+  }
+
+  // The "p" ceiling for a quality setting: 0 = no ceiling (the top level).
+  function wantHeight(q) {
+    var want = parseInt(q, 10);
+    if (want > 0) return want;
+    return q === 'best' ? capGet() : 0;
+  }
+
+  // The user's choice (Green) becomes the default: stored here, or by the top frame for the frame player.
+  function persistQuality(q) {
+    if (FP) { FP.quality = q; sendTop({ type: 'fp-quality', id: FP.id, q: q }); }
+    else { SETTINGS.quality = q; saveSettings(); }
+  }
+
+  // hls.js level info for the current stream: levels[i] is hls.js' level i (it sorts by bitrate, low first),
+  // order lists the indexes best first. cur is the forced level, -1 = Auto (ABR); now the level that plays.
+  function hlLevels(h) {
+    var out = [], src = h.levels || [], i, lv, u;
+    for (i = 0; i < src.length; i++) {
+      lv = src[i];
+      u = lv.uri || (Array.isArray(lv.url) ? lv.url[0] : lv.url) || '';
+      out.push({ i: i, w: lv.width || 0, h: lv.height || 0, bw: lv.bitrate || lv.maxBitrate || 0, p: nominalP(lv.width || 0, lv.height || 0, String(u)) });
+    }
+    return out;
+  }
+
+  function lvName(l) { return l.p ? l.p + 'p' : (l.h ? l.h + 'p' : (l.bw ? fmtMbps(l.bw) : 'level ' + (l.i + 1))); }
+  function lvDetail(l) {
+    var bits = [];
+    if (l.w && l.h) bits.push(l.w + 'x' + l.h);
+    if (l.bw > 1000) bits.push(fmtMbps(l.bw));
+    return lvName(l) + (bits.length ? ' (' + bits.join(', ') + ')' : '');
+  }
+
+  // Index of the level to start on, or -1 = Auto.
+  function hlTarget(hl) {
+    var q = curQualitySetting();
+    if (q === 'master') return -1;
+    var want = wantHeight(q), i;
+    if (want) for (i = 0; i < hl.order.length; i++) if (hl.levels[hl.order[i]].p <= want) return hl.order[i];
+    return want ? hl.order[hl.order.length - 1] : hl.order[0];
+  }
+
+  var DOWNS = [];   // automatic quality step-downs since the page loaded (shown in the debug panel)
+
+  function newSw(now) { return { t: -1, at: now, last: now, smooth: 0, recorded: false, bufStalls: [] }; }
+
+  // MANIFEST_PARSED of the master playlist: learn the levels, then force the wanted one (unless Auto).
+  function hlInit(h) {
+    var levels = hlLevels(h), order = [], i;
+    for (i = 0; i < levels.length; i++) order.push(i);
+    order.sort(function (a, b) { return (levels[b].p - levels[a].p) || (levels[b].bw - levels[a].bw); });
+    var hl = OV.hl = { levels: levels, order: order, cur: -1, now: -1, setAt: 0 };
+    if (levels.length < 2) { hl.now = 0; hl.cur = 0; return; }
+    var li = hlTarget(hl);
+    log('levels', levels.map(function (l) { return l.i + ':' + lvDetail(l); }).join(' | '), '-> start ' + (li < 0 ? 'Auto (ABR)' : lvName(levels[li])));
+    if (li < 0) { hl.cur = -1; return; }
+    hl.cur = hl.now = li;
+    hl.setAt = Date.now();
+    try { h.autoLevelCapping = -1; } catch (e) {}
+    try { h.startLevel = li; } catch (e) {}
+    try { h.currentLevel = li; } catch (e) {}   // a manual level also switches ABR off
+    try { h.nextLevel = li; } catch (e) {}
+    hlSyncVidx();
+  }
+
+  // hls.js reports a level it switched to. On a forced level only hls.js' own error fallback (segments that time out
+  // or fail) moves it: a lower level is adopted and logged as an automatic downswitch; a higher one is undone.
+  function hlOnSwitched(h, li) {
+    var hl = OV.hl, now = Date.now();
+    hl.now = li;
+    if (hl.cur < 0 || li === hl.cur || now - hl.setAt < 3000) return;
+    var from = hl.levels[hl.cur], to = hl.levels[li];
+    if (!to) return;
+    if (hl.order.indexOf(li) > hl.order.indexOf(hl.cur)) {
+      var text = lvName(from) + ' stalled \u2192 ' + lvName(to);
+      hl.cur = li;
+      hl.setAt = now;
+      OV.sw = newSw(now);
+      capSet(to.p);
+      hlSyncVidx();
+      DOWNS.push(text + ' (hls.js error fallback) at ' + fmtTime(isFinite(OV.v.currentTime) ? OV.v.currentTime : 0));
+      if (DOWNS.length > 8) DOWNS.shift();
+      log('auto-downswitch by hls.js', text);
+      OV.osdUntil = now + CFG.osdMs;
+      flashOv(text, 5000);
+    } else {
+      hl.setAt = now;
+      log('hls.js moved up by itself, forcing', lvName(from));
+      try { h.currentLevel = hl.cur; } catch (e) {}
+    }
+  }
+
+  // Switch the playing hls.js level without a reload: li = level index, -1 = Auto (ABR on).
+  function hlApply(li) {
+    var h = OV.hls, hl = OV.hl;
+    if (!h || !hl) return;
+    hl.cur = li;
+    hl.setAt = Date.now();
+    if (li >= 0) {
+      hl.now = li;
+      try { h.autoLevelCapping = -1; } catch (e) {}
+      try { h.currentLevel = li; } catch (e) {}
+    } else {
+      try { h.currentLevel = -1; } catch (e) {}
+    }
+    OV.sw = newSw(Date.now());
+    hlSyncVidx();
+  }
+
+  // Keep the variant list's selection (used when the engine is switched, or hls.js falls back) in step with the level.
+  function hlSyncVidx() {
+    var c = OV.cur, hl = OV.hl, vs = c && c.variants, i, l;
+    if (!vs || !vs.length || !hl) return;
+    if (hl.cur < 0) { if (vs[vs.length - 1].master) c.vIdx = vs.length - 1; return; }
+    l = hl.levels[hl.cur];
+    for (i = 0; i < vs.length; i++) if (!vs[i].master && variantHeight(vs[i]) === l.p) { c.vIdx = i; return; }
   }
 
   function hlsStart(url, tok) {
@@ -1393,11 +1568,14 @@
       var v = freshVideo();
       ownActive = true;
       ownUrls[url] = 1;
+      var lvlMode = !!OV.cur.lvl;   // the master playlist is loaded and hls.js manages the levels
       var h = new Hls(hlsConfig());
       OV.hls = h;
+      OV.hl = null;
       OV.hlsRecovered = false;
       h.on(Hls.Events.ERROR, function (ev, d) {
         if (!OV || OV.engTok !== tok || OV.hls !== h) return;
+        if (d && d.details === 'bufferStalledError') hlBufStall();
         if (!d || !d.fatal) { log('hls.js non-fatal', d && d.details); return; }
         if (d.type === Hls.ErrorTypes.MEDIA_ERROR && !OV.hlsRecovered) {
           OV.hlsRecovered = true;
@@ -1407,11 +1585,11 @@
         }
         engineFail('hlsjs', 'hls.js ' + d.type + ' / ' + d.details + (d.response && d.response.code ? ' HTTP ' + d.response.code : ''), tok, false, d.details || d.type);
       });
-      h.on(Hls.Events.MANIFEST_PARSED, function (ev, d) {
-        if (OV && OV.engTok === tok && OV.hls === h && d && d.levels && d.levels.length > 1) {
-          var li = hlsPickLevel(d.levels);
-          if (li >= 0) { try { h.currentLevel = li; } catch (e) {} }
-        }
+      h.on(Hls.Events.LEVEL_SWITCHED, function (ev, d) {
+        if (OV && OV.engTok === tok && OV.hls === h && OV.hl && d && typeof d.level === 'number') hlOnSwitched(h, d.level);
+      });
+      h.on(Hls.Events.MANIFEST_PARSED, function () {
+        if (OV && OV.engTok === tok && OV.hls === h && lvlMode) { try { hlInit(h); } catch (e) { err('hlInit', e); } }
         playSafe(v);
       });
       h.attachMedia(v);
@@ -1441,6 +1619,8 @@
     var text = 'MSE stall: playhead stuck at ' + t.toFixed(2) + ' s for ' + Math.round((now - OV.lastTAt) / 1000) + ' s, readyState ' + v.readyState +
       ', buffered to ' + bufferedEnd(v).toFixed(1) + ' s, frames decoded/dropped ' + dec + ' (hls.js ' + HLS.ver + ', ' + engLabel('hlsjs') + ')';
     log(text);
+    // Safety net: on a fixed quality level a lower level is tried before the engine is blamed.
+    if (stepDown('MSE stall')) { OV.lastTAt = now; return; }
     setResult('hlsjs', 'stall@' + t.toFixed(1));
     if (!OV.hlsRecovered && OV.hls) {
       OV.hlsRecovered = true;
@@ -1471,6 +1651,7 @@
     if (!OV) return;
     if (OV.fp) frameStop();
     if (OV.hls) { try { OV.hls.destroy(); } catch (e) {} OV.hls = null; }
+    OV.hl = null;
     ownActive = false;
     if (OV.av) {
       var a = OV.av;
@@ -1494,17 +1675,30 @@
       if (!OV || OV.token !== token) return;
       OV.cur.variants = res.variants;
       OV.cur.master = res.master;
+      OV.cur.nProbed = res.nProbed || 0;
       OV.cur.vIdx = pickQualityIdx(res.variants);
-      OV.cur.chosen = res.variants.length ? res.variants[OV.cur.vIdx].url : res.url;
       OV.cur.note = res.note;
-      log('resolved', res.note, OV.cur.chosen);
+      OV.cur.resolved = true;
+      log('resolved', res.note);
       cb();
     });
   }
 
+  // What the engine loads. hls.js gets the master playlist and manages the levels itself (level mode: forced
+  // default level, seamless switching), unless the master is degraded (variants had to be probed): then, like
+  // the other engines, it plays the chosen variant and a quality change reloads it.
+  function chooseFor(name) {
+    var c = OV.cur;
+    c.lvl = name === 'hlsjs' && !c.nProbed;
+    c.chosen = c.lvl ? c.master : (c.variants.length ? c.variants[c.vIdx].url : c.url);
+  }
+
   function launch(name) {
     if (!OV || !OV.cur) return;
-    if (name !== 'frame' && !OV.cur.chosen) { resolveCur(function () { launch(name); }); return; }
+    if (name !== 'frame') {
+      if (!OV.cur.resolved) { resolveCur(function () { launch(name); }); return; }
+      chooseFor(name);
+    }
     var tok = ++OV.engTok;
     stopEngine();
     OV.engine = name;
@@ -1516,6 +1710,8 @@
     OV.stuck = false;
     OV.lastT = -1;
     OV.lastTAt = Date.now();
+    OV.sw = newSw(Date.now());
+    OV.userPause = false;
     OV.osdUntil = Date.now() + 60000;
     if (name === 'frame') OV.el.className = 'ov fr';
     setMsg('Loading (' + engLabel(name) + ')...', true);
@@ -1549,6 +1745,8 @@
     if (short !== null && short !== 'switched') setResult(name, short || (unavailable ? 'unavailable' : reason.split('\n')[0]));
     log('engine failed', name, reason);
     var quick = !OV.played || (OV.engStart > 0 && Date.now() - OV.engStart < CFG.fallbackMs);
+    // The next engine continues from where this one got to (never from the stored point again).
+    if (OV.played) { var cp = curPos(); if (cp) { OV.resumeAt = cp; OV.resumeFromStore = false; } }
     OV.engTok++;               // ignore late events of the failed engine
     OV.engStart = 0;
     stopEngine();
@@ -1602,9 +1800,9 @@
 
   function pickQualityIdx(vs) {
     if (!vs || !vs.length) return 0;
-    var q = FP ? FP.quality : SETTINGS.quality;
+    var q = curQualitySetting();
     if (q === 'master') return vs[vs.length - 1].master ? vs.length - 1 : 0;
-    var want = parseInt(q, 10);
+    var want = wantHeight(q);
     if (!want) return 0;
     var last = 0;
     for (var i = 0; i < vs.length; i++) {
@@ -1641,21 +1839,37 @@
     if (!OV) return;
     var token = ++OV.token;
     savePos(true);
-    var key = streamKey(url);
-    OV.cur = { url: url, title: title, key: key, master: url, chosen: null, variants: [], vIdx: 0, note: '', tried: {} };
+    var key = posKey(url);
+    OV.cur = { url: url, title: title, key: key, master: url, chosen: null, resolved: false, lvl: false, nProbed: 0, variants: [], vIdx: 0, note: '', tried: {}, cleared: false };
     OV.stuck = false;
     OV.lastT = -1;
     OV.lastTAt = Date.now();
     OV.resumeKey = key;
-    var saved = lsGet('pos', {})[key];
-    OV.resumeAt = saved && saved.t > 15 && (!saved.d || saved.t < saved.d - 45) ? saved.t : 0;
-    if (FP && FP.start && FP.startKey === key) { if (FP.start > OV.resumeAt) OV.resumeAt = FP.start; FP.start = 0; }
+    OV.resumeAt = 0;
+    OV.resumeFromStore = false;
+    OV.resumeRecAt = 0;
+    hideResumePrompt();
     OV.engTok++;
     OV.engStart = 0;
     stopEngine();
     RES = { key: key, map: {}, fmap: {} };
     OV.osdUntil = Date.now() + 60000;
-    beginEngine();
+    setMsg('Loading...', true);
+    // The resume point is read once, here, as the newest of what the stores hold (and what the top frame passed to a
+    // frame player). It is applied once, when the media is ready (applyResume).
+    posGet(key, 2000).then(function (rec) {
+      if (!OV || OV.token !== token) return;
+      if (FP && FP.start && FP.startKey === key) {
+        var fr = { pos: FP.start, updatedAt: FP.startAt || 0, dur: 0 };
+        FP.start = 0;
+        if (!rec || fr.updatedAt > rec.updatedAt) rec = fr;
+      }
+      POSDBG.key = key;
+      POSDBG.rec = rec;
+      if (posUsable(rec)) { OV.resumeAt = rec.pos; OV.resumeFromStore = true; OV.resumeRecAt = rec.updatedAt; }
+      log('resume point', rec ? (rec.cleared ? 'cleared' : fmtTime(rec.pos)) + ' updated ' + Math.round((Date.now() - rec.updatedAt) / 1000) + ' s ago' : 'none', 'key', key);
+      beginEngine();
+    });
   }
 
   function wireVideo(v) {
@@ -1674,23 +1888,36 @@
     switch (ev.type) {
       case 'loadedmetadata':
         if (v.kind !== 'avplay') setMsg('');
-        if (OV.resumeAt > 0 && isFinite(v.duration) && OV.resumeAt < v.duration - 5) {
-          try { v.currentTime = OV.resumeAt; log('resume at', OV.resumeAt); } catch (e) {}
-        }
-        OV.resumeAt = 0;
+        applyResume();
+        break;
+      case 'durationchange':
+        applyResume();
         break;
       case 'canplay':
       case 'playing':
       case 'seeked':
         spinner(false);
-        if (ev.type === 'playing') { setMsg(''); OV.stuck = false; }
+        if (ev.type === 'seeked') { savePos(true); if (FP) fpReport(true); }
+        if (ev.type === 'playing') {
+          setMsg('');
+          OV.stuck = false;
+          if (OV.wasPaused) {   // resumed after a user pause: a brief play icon, the OSD hides after ~3 s
+            OV.wasPaused = false;
+            OV.userPause = false;
+            OV.playIconUntil = Date.now() + 900;
+            OV.osdUntil = Date.now() + 3000;
+          }
+        }
         break;
       case 'waiting':
       case 'seeking':
         spinner(true);
         break;
       case 'pause':
+        if (OV.userPause) OV.wasPaused = true;
         OV.osdUntil = Date.now() + 60000;
+        savePos(true);   // a pause is where people stop watching: save right away
+        if (FP) fpReport(true);
         break;
       case 'ended':
         onEnded();
@@ -1731,27 +1958,125 @@
     if (s) s.style.display = on ? 'block' : 'none';
   }
 
-  function posStore(key, t, d, clear) {
-    var all = lsGet('pos', {});
-    if (clear || (isFinite(d) && d > 0 && t > d - 45)) delete all[key];
-    else all[key] = { t: Math.floor(t), d: isFinite(d) ? Math.floor(d) : 0, ts: Date.now() };
+  // ---- resume position store ---------------------------------------------------------------------
+  // One record per episode: { pos, dur, updatedAt, title, cleared }, key = posKey(stream url). Every writer
+  // stamps updatedAt and the NEWEST record wins wherever two meet (local storage, the shared store page, the
+  // top frame and the player iframe), so a stale writer can never put an older position over a newer one.
+  // Written to this origin's localStorage and, when reachable, to the shared store page (the bookmarks iframe).
+  var POSDBG = { key: '', rec: null, savedAt: 0, savedPos: 0, via: '-', applied: '' };
+
+  function posLocalGet(key) { var r = lsGet('pos2', {})[key]; return r && typeof r === 'object' && typeof r.updatedAt === 'number' ? r : null; }
+
+  function posLocalPut(key, rec) {
+    var all = lsGet('pos2', {}), cur = all[key];
+    if (cur && cur.updatedAt > rec.updatedAt) return false;
+    all[key] = rec;
     var keys = Object.keys(all);
-    if (keys.length > 200) {
-      keys.sort(function (a, b) { return (all[a].ts || 0) - (all[b].ts || 0); });
-      for (var i = 0; i < keys.length - 150; i++) delete all[keys[i]];
+    if (keys.length > 300) {
+      keys.sort(function (a, b) { return (all[a].updatedAt || 0) - (all[b].updatedAt || 0); });
+      for (var i = 0; i < keys.length - 250; i++) delete all[keys[i]];
     }
-    lsSet('pos', all);
+    lsSet('pos2', all);
+    return true;
   }
 
+  function posNewest(a, b) {
+    if (!a) return b || null;
+    if (!b) return a;
+    return b.updatedAt > a.updatedAt ? b : a;
+  }
+
+  // -> Promise<record|null>, newest of this origin's storage and the shared store; never waits more than ms.
+  function posGet(key, ms) {
+    var local = posLocalGet(key);
+    return new Promise(function (resolve) {
+      var done = false, t = null;
+      var fin = function (shared) {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        var rec = posNewest(local, shared && typeof shared.updatedAt === 'number' ? shared : null);
+        POSDBG.key = key;
+        POSDBG.rec = rec;
+        resolve(rec);
+      };
+      t = setTimeout(function () { fin(null); }, ms || 2000);
+      bmCall('pos-get', { key: key }).then(function (res) { fin(res && res.ok ? res.pos : null); });
+    });
+  }
+
+  function posUsable(rec) {
+    return !!rec && !rec.cleared && rec.pos > 15 && (!rec.dur || rec.pos < rec.dur - CFG.finishedSec);
+  }
+
+  // clear = the episode is finished or the user started over; an episode within finishedSec of its end is cleared too.
+  // at = when the position was sampled (a relayed frame status keeps its own time, so it cannot look newer than it is).
+  function posSave(key, t, d, title, clear, at) {
+    if (!key) return;
+    var done = !clear && isFinite(d) && d > 0 && t > d - CFG.finishedSec;
+    var rec = { pos: clear || done ? 0 : Math.floor(t), dur: isFinite(d) ? Math.floor(d) : 0, updatedAt: at || Date.now(),
+      title: String(title || '').slice(0, 120), cleared: !!(clear || done) };
+    posLocalPut(key, rec);
+    POSDBG.key = key; POSDBG.rec = rec; POSDBG.savedAt = Date.now(); POSDBG.savedPos = rec.pos; POSDBG.via = 'local';
+    bmCall('pos-put', { key: key, rec: rec }).then(function (res) { if (res && res.ok && POSDBG.rec === rec) POSDBG.via = 'local+shared'; });
+  }
+
+  function posDebug() {
+    var r = POSDBG.rec, ago = function (ts) { return ts ? Math.round((Date.now() - ts) / 1000) + ' s ago' : 'never'; };
+    return 'resume key=' + (POSDBG.key || '-') + '  stored=' + (r ? (r.cleared ? 'cleared' : fmtTime(r.pos)) + ' (updated ' + ago(r.updatedAt) + ')' : 'none') +
+      '  last save ' + (POSDBG.savedAt ? fmtTime(POSDBG.savedPos) + ' ' + ago(POSDBG.savedAt) + ' via ' + POSDBG.via : 'none yet') + (POSDBG.applied ? '  applied ' + POSDBG.applied : '');
+  }
+
+  // Saves the playing position. Never before the resume seek has happened (the player still sits at 0 then and would
+  // overwrite the stored position), and never for an episode that was cleared (finished / next episode).
   function savePos(force, clear) {
     if (!OV || !OV.cur || !OV.cur.key) return;
     if (OV.engine === 'frame') return;   // the frame engine reports its position (frameMessage)
-    var v = OV.v;
     if (!OV.cur.chosen) return;
     OV.lastSave = Date.now();
-    var t = v.currentTime, d = v.duration;
-    if (!isFinite(t) || !(t > 0) && !clear) return;
-    posStore(OV.cur.key, t, d, clear);
+    if (clear) { OV.cur.cleared = true; posSave(OV.cur.key, 0, 0, OV.cur.title, true); return; }
+    if (OV.cur.cleared || OV.resumeAt > 0 || !OV.played) return;
+    var v = OV.v, t = v.currentTime, d = v.duration;
+    if (!isFinite(t) || !(t > 0)) return;
+    posSave(OV.cur.key, t, d, OV.cur.title, false);
+  }
+
+  // Resume exactly once per open: called at loadedmetadata / durationchange, consumes OV.resumeAt.
+  function applyResume() {
+    if (!OV || !(OV.resumeAt > 0)) return;
+    var v = OV.v, t = OV.resumeAt;
+    if (!isFinite(v.duration) || !(v.duration > 0)) return;   // duration not known yet: durationchange calls again
+    OV.resumeAt = 0;
+    var stored = OV.resumeFromStore;
+    OV.resumeFromStore = false;
+    if (t >= v.duration - 5) return;
+    try { v.currentTime = t; } catch (e) {}
+    POSDBG.applied = fmtTime(t) + (stored ? ' (stored)' : ' (switch)');
+    log('resume at', fmtTime(t), stored ? '(stored position)' : '(same position after a switch)');
+    if (stored) showResumePrompt(t);
+  }
+
+  function showResumePrompt(t) {
+    OV.resumePrompt = { t: t, until: Date.now() + CFG.resumePromptMs };
+    var rp = OV.el.querySelector('.rp');
+    rp.textContent = 'Resume from ' + fmtTime(t) + '?   OK = resume   Back = start over';
+    rp.style.display = 'block';
+  }
+
+  function hideResumePrompt() {
+    if (!OV) return;
+    OV.resumePrompt = null;
+    var rp = OV.el.querySelector('.rp');
+    if (rp) rp.style.display = 'none';
+  }
+
+  function startOver() {
+    hideResumePrompt();
+    try { OV.v.currentTime = 0; } catch (e) {}
+    OV.cur.cleared = false;
+    posSave(OV.cur.key, 0, 0, OV.cur.title, true);
+    OV.resumeAt = 0;
+    flashOv('Starting from the beginning', 1800);
   }
 
   // ---- seeking ----------------------------------------------------------------
@@ -1837,10 +2162,21 @@
     var v = OV.v;
     if (v.paused || v.ended) {
       if (!OV.played && OV.engStart) OV.engStart = Date.now();   // a start the user triggered (autoplay was refused) gets its full time
+      if (OV.userPause) OV.wasPaused = true;
       var p = v.play();
       if (p && p.catch) p.catch(function () {});
-    } else v.pause();
+    } else {
+      OV.userPause = true;
+      v.pause();
+    }
     if (v.kind === 'avplay') ovRender();
+    OV.osdUntil = Date.now() + CFG.osdMs;
+  }
+
+  // Stop key: pause (never close) and show the OSD.
+  function pausePlayer() {
+    if (!OV) return;
+    if (!OV.v.paused) togglePlay();
     OV.osdUntil = Date.now() + CFG.osdMs;
   }
 
@@ -1869,6 +2205,9 @@
         OV.osdUntil = now + 600000;
       }
     } else { OV.lastTAt = now; }
+    if (OV.resumePrompt && now > OV.resumePrompt.until) hideResumePrompt();
+    swWatch(now);
+    if (!OV) return;
     // hls.js: playhead stuck with data buffered ("MSE stall"): recover once, then give up on the engine.
     if (OV.engine === 'hlsjs' && OV.hls && !v.paused && !v.seeking && v.readyState >= 3 && now - OV.lastTAt >= CFG.mseStallMs && !OV.stalling) {
       OV.stalling = true;
@@ -1878,6 +2217,8 @@
     // The engine never got going: count it as failed (auto mode then tries the next engine).
     // (A paused video is waiting for the user, for example after a rejected autoplay: not a failure.)
     if (!OV.played && OV.engine && OV.engStart && now - OV.engStart > CFG.startMs && !v.paused) {
+      // Starved at a fixed level (not decoding trouble: readyState < 3): a lower level may start where this one cannot.
+      if (v.readyState < 3 && stepDown('no data for ' + Math.round(CFG.startMs / 1000) + ' s')) { OV.engStart = Date.now(); return; }
       engineFail(OV.engine, 'no playback progress for ' + Math.round(CFG.startMs / 1000) + ' s (readyState ' + v.readyState + ', t=' + Math.round(v.currentTime) + ')', OV.engTok, false, 'no progress');
     }
     ovRender();
@@ -1895,9 +2236,8 @@
     var q = v.videoWidth ? v.videoWidth + 'x' + v.videoHeight : '';
     var note = OV.cur ? OV.cur.note : '';
     el.querySelector('.sub').textContent = (q ? q : 'resolution n/a') + (OV.engNote ? '   (' + OV.engNote + ')' : '') + (note ? '   ' + note : '');
-    var nvar = OV.cur ? OV.cur.variants.length : 0, vcur = nvar ? OV.cur.variants[OV.cur.vIdx] : null;
     el.querySelector('.ce').textContent = 'Engine: ' + (OV.engine ? engLabel(OV.engine) : '-') + (OV.auto ? ' (auto)' : '') + '   [Yellow]';
-    el.querySelector('.cq').textContent = 'Quality: ' + (vcur ? vcur.label + ' ' + (OV.cur.vIdx + 1) + '/' + nvar : 'single') + '   [Green]';
+    el.querySelector('.cq').textContent = 'Quality: ' + qualityText() + '   [Green]';
     el.querySelector('.pos').textContent = fmtTime(cur);
     el.querySelector('.dur').textContent = isFinite(dur) ? fmtTime(dur) : 'live';
     var st = v.error ? 'ERROR' : (v.seeking || (v.readyState < 3 && !v.paused)) ? 'buffering' : v.paused ? '|| paused' : '\u25B6';
@@ -1913,6 +2253,14 @@
       mkl.textContent = fmtTime(sc.target) + '  (' + (delta >= 0 ? '+' : '-') + fmtTime(Math.abs(delta)) + ')';
     } else { mk.style.display = 'none'; mkl.style.display = 'none'; }
     el.querySelector('.state').textContent = st;
+    // Big icon: pause bars while the user's pause lasts, a play triangle for a moment after resuming.
+    var pm = v.paused && OV.userPause && !v.error && !OV.listOpen ? 'pause' : (now < OV.playIconUntil && !v.paused ? 'play' : '');
+    if (pm !== OV.piMode) {
+      OV.piMode = pm;
+      var pi = el.querySelector('.pi');
+      pi.innerHTML = pm === 'pause' ? PI_PAUSE : pm === 'play' ? PI_PLAY : '';
+      pi.style.display = pm ? 'flex' : 'none';
+    }
     var fill = el.querySelector('.fill'), buf = el.querySelector('.buf');
     if (isFinite(dur) && dur > 0) {
       fill.style.width = Math.min(100, cur / dur * 100) + '%';
@@ -1927,24 +2275,167 @@
   // ---- quality (Green) and engine (Yellow) ------------------------------------------
   function curPos() {
     if (!OV) return 0;
-    var t = OV.pendingSeek != null ? OV.pendingSeek : OV.v.currentTime;
+    var t = OV.pendingSeek != null ? OV.pendingSeek : (OV.engine === 'frame' && OV.fp && OV.fp.st ? OV.fp.st.t : OV.v.currentTime);
     return isFinite(t) && t > 1 ? t : 0;
   }
 
+  // The playing quality for the OSD, for example "1080p (1920x800, 2.1 Mbps)" or "Auto (now 720p)".
+  function qualityText() {
+    if (!OV || !OV.cur) return '-';
+    var c = OV.cur, v = OV.v, hl = OV.hl, vw = v ? v.videoWidth : 0, vh = v ? v.videoHeight : 0;
+    if (c.lvl) {
+      if (!hl) return 'loading...';
+      if (hl.cur < 0) {
+        var nl = hl.now >= 0 ? hl.levels[hl.now] : null;
+        return 'Auto' + (nl ? ' (now ' + lvName(nl) + ')' : (vh ? ' (now ' + nominalP(vw, vh) + 'p)' : ''));
+      }
+      return lvDetail(hl.levels[hl.cur]);
+    }
+    var vs = c.variants, vcur = vs.length ? vs[c.vIdx] : null;
+    if (!vcur) return 'single' + (vw ? ' (' + vw + 'x' + vh + ')' : '');
+    if (vcur.master) return 'Auto' + (vh ? ' (now ' + nominalP(vw, vh) + 'p)' : '');
+    var bits = [], w = vcur.w || vw, h = vcur.h || vh;
+    if (w && h) bits.push(w + 'x' + h);
+    if (vcur.bw > 1000) bits.push(fmtMbps(vcur.bw));
+    return (variantHeight(vcur) ? variantHeight(vcur) + 'p' : vcur.label) + (bits.length ? ' (' + bits.join(', ') + ')' : '');
+  }
+
+  // Debug lines about the quality: level, ABR state, automatic step-downs.
+  function qualityDebug() {
+    var out = [];
+    if (!OV || !OV.cur) return out;
+    var c = OV.cur, hl = OV.hl, cap = capGet();
+    if (c.lvl && hl) {
+      var n = hl.levels.length, li = hl.cur >= 0 ? hl.cur : hl.now, l = li >= 0 ? hl.levels[li] : null;
+      out.push('level ' + (l ? (l.i + 1) + '/' + n + ' ' + (l.w || '?') + 'x' + (l.h || '?') + ' ' + (l.bw > 1000 ? (l.bw / 1e6).toFixed(2) + ' Mbps' : '?') + (l.i === hl.order[0] ? ' (top)' : '') : '?/' + n) +
+        '  ABR ' + (hl.cur < 0 ? 'on (Auto)' : 'off (forced ' + lvName(hl.levels[hl.cur]) + ')') + '  default=' + curQualitySetting() + (cap ? '  host cap ' + cap + 'p' : ''));
+    } else {
+      var vs = c.variants, vc = vs.length ? vs[c.vIdx] : null;
+      out.push('variant ' + (vc ? (c.vIdx + 1) + '/' + vs.length + ' ' + (vc.master ? 'master (Auto)' : variantHeight(vc) + 'p') : 'single') +
+        '  reload-switch  default=' + curQualitySetting() + (cap ? '  host cap ' + cap + 'p' : ''));
+    }
+    var d = DOWNS;
+    out.push('auto-downswitch: ' + d.length + (d.length ? '  last: ' + d[d.length - 1] : ''));
+    return out;
+  }
+
+  // One Green press: 1080p -> 720p -> 480p -> Auto -> 1080p ... (every level, best first, then Auto).
+  // hls.js: hls.currentLevel = i, seamless; other engines reload the variant at the same position.
   function cycleQuality() {
     if (!OV || !OV.cur || !OV.cur.chosen) return;
-    var vs = OV.cur.variants;
+    var c = OV.cur, hl = OV.hl, q;
+    if (c.lvl) {
+      if (!hl || hl.levels.length < 2) { flashOv(hl ? 'Only one quality available' : 'Quality: loading...'); return; }
+      var seq = hl.order.concat([-1]), pos = seq.indexOf(hl.cur), next = seq[(pos + 1) % seq.length];
+      hlApply(next);
+      q = next < 0 ? 'master' : next === hl.order[0] ? 'best' : String(hl.levels[next].p);
+      if (next >= 0) {   // an explicit pick overrides the per-host cap that a stall left behind
+        var cap = capGet(), np = hl.levels[next].p;
+        if (cap && np > cap) capSet(next === hl.order[0] ? 0 : np);
+      }
+      persistQuality(q);
+      OV.stuck = false;
+      log('quality ->', qualityText(), '(hls.js level ' + next + ')');
+      flashOv('Quality: ' + qualityText() + '\n(saved as default)', 2500);
+      return;
+    }
+    var vs = c.variants;
     if (!vs || vs.length < 2) { flashOv('Only one quality available'); return; }
-    OV.cur.vIdx = (OV.cur.vIdx + 1) % vs.length;
-    var nv = vs[OV.cur.vIdx];
-    OV.cur.chosen = nv.url;
-    OV.cur.note = 'quality ' + nv.label;
+    applyVariant((c.vIdx + 1) % vs.length, true);
+  }
+
+  // Variant mode (native, or hls.js on a degraded master): play variant i at the same position.
+  function applyVariant(i, byUser) {
+    var c = OV.cur, vs = c.variants, nv = vs[i];
+    c.vIdx = i;
+    c.chosen = nv.url;
+    c.note = 'quality ' + nv.label;
     var pos = curPos();
     if (pos) OV.resumeAt = pos;
     OV.stuck = false;
-    OV.cur.tried = {};
+    c.tried = {};
     log('quality ->', nv.label, nv.url);
+    if (byUser) {
+      var q = nv.master ? 'master' : i === 0 ? 'best' : String(variantHeight(nv));
+      var cap = capGet(), np = variantHeight(nv);
+      if (!nv.master && cap && np > cap) capSet(i === 0 ? 0 : np);
+      persistQuality(q);
+      flashOv('Quality: ' + (nv.master ? 'Auto' : variantHeight(nv) + 'p (loading...)') + '\n(saved as default)', 2500);
+    }
     launch(OV.engine || 'native');
+  }
+
+  // ---- safety net: step the quality down when a fixed level stalls ---------------------------------
+  // Never steps up by itself (Auto mode, where ABR rules, is the only exception). The level that worked is
+  // remembered per host (capSet) so the next start begins there.
+  function stepDown(reason) {
+    if (!OV || !OV.cur) return false;
+    var c = OV.cur, now = Date.now(), from, to, text;
+    if (c.lvl) {
+      var hl = OV.hl;
+      if (!hl || hl.cur < 0 || !OV.hls) return false;      // Auto: ABR decides
+      var pos = hl.order.indexOf(hl.cur);
+      if (pos < 0 || pos >= hl.order.length - 1) return false;
+      from = hl.levels[hl.cur]; to = hl.levels[hl.order[pos + 1]];
+      text = lvName(from) + ' stalled \u2192 ' + lvName(to);
+      hlApply(to.i);
+      capSet(to.p);
+    } else {
+      var vs = c.variants, i = c.vIdx;
+      if (!vs.length || vs[i].master || i + 1 >= vs.length || vs[i + 1].master) return false;
+      from = vs[i]; to = vs[i + 1];
+      text = variantHeight(from) + 'p stalled \u2192 ' + variantHeight(to) + 'p';
+      capSet(variantHeight(to));
+      applyVariant(i + 1, false);
+    }
+    var line = text + ' (' + reason + ') at ' + fmtTime(isFinite(OV.v.currentTime) ? OV.v.currentTime : 0);
+    DOWNS.push(line);
+    if (DOWNS.length > 8) DOWNS.shift();
+    log('auto-downswitch', line);
+    OV.stuck = false;
+    OV.osdUntil = now + CFG.osdMs;
+    flashOv(text, 5000);
+    return true;
+  }
+
+  // hls.js bufferStalledError (non-fatal): N within the window means this level is too heavy.
+  function hlBufStall() {
+    var sw = OV && OV.sw;
+    if (!sw || OV.v.paused) return;   // a user pause is not a stall
+    var now = Date.now();
+    sw.bufStalls.push(now);
+    sw.smooth = 0;
+    sw.bufStalls = sw.bufStalls.filter(function (t) { return now - t <= CFG.bufStallWinMs; });
+    if (sw.bufStalls.length >= CFG.bufStallN) {
+      sw.bufStalls = [];
+      stepDown(CFG.bufStallN + ' buffer stalls in ' + Math.round(CFG.bufStallWinMs / 1000) + ' s');
+    }
+  }
+
+  // Called every tick. A stall = the playhead stuck for 4 s with readyState < 3 while playing (the playhead stuck
+  // with data buffered is the MSE stall detector's case). Also times smooth playback for the per-host memory.
+  // A paused, seeking or scrubbing player is never a stall.
+  function swWatch(now) {
+    var v = OV.v, sw = OV.sw;
+    if (!sw) sw = OV.sw = newSw(now);
+    if (v.paused || v.seeking || !OV.played || OV.pendingSeek != null) { sw.t = v.currentTime; sw.at = now; sw.last = now; return; }
+    var dt = Math.min(now - sw.last, 1000);
+    sw.last = now;
+    if (Math.abs(v.currentTime - sw.t) > 0.01) {
+      sw.t = v.currentTime; sw.at = now; sw.smooth += dt;
+    } else if (v.readyState < 3 && now - sw.at >= CFG.stallStepMs) {
+      sw.smooth = 0;
+      sw.at = now;
+      stepDown('stalled ' + Math.round(CFG.stallStepMs / 1000) + ' s, readyState ' + v.readyState);
+      return;
+    }
+    if (sw.smooth >= CFG.smoothMs && !sw.recorded) {
+      sw.recorded = true;
+      var cap = capGet(), c = OV.cur, p = 0, top = 0;
+      if (c.lvl && OV.hl && OV.hl.cur >= 0) { p = OV.hl.levels[OV.hl.cur].p; top = OV.hl.levels[OV.hl.order[0]].p; }
+      else if (!c.lvl && c.variants.length && !c.variants[c.vIdx].master) { p = variantHeight(c.variants[c.vIdx]); top = variantHeight(c.variants[0]); }
+      if (cap && p > cap) { capSet(p >= top ? 0 : p); log('level ' + p + 'p played smoothly for ' + Math.round(CFG.smoothMs / 1000) + ' s: host cap ' + (p >= top ? 'removed' : 'raised to ' + p + 'p')); }
+    }
   }
 
   function cycleEngine() {
@@ -2197,7 +2688,7 @@
       type: 'fp-open', id: fp.id, url: OV.cur.url, title: itemTitle(OV.item),
       list: OV.list ? plainTree(OV.list) : null, leafPath: OV.leaf ? leafPath(OV.leaf) : null,
       engine: sub === 'native' ? 'native' : 'hlsjs', auto: true, quality: SETTINGS.quality,
-      start: OV.resumeAt || 0, startKey: OV.cur.key
+      start: OV.resumeAt || 0, startAt: OV.resumeAt ? OV.resumeRecAt : 0, startKey: OV.cur.key
     }, t.origin);
     setMsg('Opening the player inside the video frame (' + t.origin + ')...', true);
     fp.timer = setTimeout(function () {
@@ -2214,7 +2705,11 @@
     if (!fp) return;
     OV.fp = null;
     clearTimeout(fp.timer);
-    if (fp.st) FPLAST = { st: fp.st, origin: fp.origin };
+    if (fp.st) {
+      FPLAST = { st: fp.st, origin: fp.origin };
+      var ls = fp.st;
+      if (!fp.closing && ls.key && ls.t > 0 && ls.played && !ls.rp) posSave(ls.key, ls.t, ls.d, ls.title, false, ls.at);
+    }
     if (!fp.closing) postTo(fp.win, { type: 'fp-close', id: fp.id }, fp.origin);
     uncoverFrame();
   }
@@ -2258,7 +2753,7 @@
         lsSet('feng', feng);
         log('engine remembered: frame /', st.engine);
       }
-      if (st.key && st.t > 0 && now - fp.posAt > CFG.saveEveryMs) { fp.posAt = now; posStore(st.key, st.t, st.d); }
+      if (st.key && st.t > 0 && st.played && !st.rp && (st.force || now - fp.posAt > CFG.saveEveryMs)) { fp.posAt = now; posSave(st.key, st.t, st.d, st.title, false, st.at); }
       // The player moved to another episode by itself: keep this side's notion of "current" in step.
       if (st.leaf && OV.list) {
         var lf = leafAt(OV.list, st.leaf);
@@ -2266,8 +2761,9 @@
           OV.leaf = lf;
           OV.cur.url = OV.cur.master = lf.url;
           OV.cur.title = leafTitle(lf);
-          OV.cur.key = streamKey(lf.url);
+          OV.cur.key = posKey(lf.url);
           OV.cur.chosen = null;
+          OV.cur.resolved = false;
           OV.cur.variants = [];
           var last = lsGet('last', {});
           last[listKey(OV.list)] = streamKey(lf.url);
@@ -2276,9 +2772,13 @@
       }
       return;
     }
+    if (m.type === 'fp-quality') {   // Green inside the frame player: the choice becomes the default
+      if (QUALITY_OPTS.indexOf(m.q) >= 0) { SETTINGS.quality = m.q; saveSettings(); log('default quality ->', m.q, '(from the frame player)'); }
+      return;
+    }
     if (m.type === 'fp-closed') {
       fp.closing = true;
-      if (m.key && m.t > 0) posStore(m.key, m.t, m.d);
+      if (m.key && m.t > 0 && m.played) posSave(m.key, m.t, m.d, m.title, false, m.at);
       if (m.results && typeof m.results === 'object') RES.fmap = m.results;
       log('frame engine: the player in the iframe was closed');
       closePlayer();
@@ -2300,7 +2800,7 @@
     FP = {
       id: m.id, title: String(m.title || '').slice(0, 200), engines: m.engine === 'native' ? ['native', 'hlsjs'] : ['hlsjs', 'native'],
       auto: m.auto !== false, quality: typeof m.quality === 'string' ? m.quality : 'best',
-      start: +m.start > 0 ? +m.start : 0, startKey: String(m.startKey || ''), timer: null, exit: null, released: false
+      start: +m.start > 0 ? +m.start : 0, startAt: +m.startAt > 0 ? +m.startAt : 0, startKey: String(m.startKey || ''), timer: null, exit: null, released: false
     };
     sendTop({ type: 'fp-ack', id: FP.id });
     log('frame player requested by the top frame', m.url);
@@ -2316,8 +2816,8 @@
       sendTop({ type: 'fp-fail', id: id, reason: 'the iframe could not create the player' + (ERRS.length ? ': ' + ERRS[ERRS.length - 1] : ''), results: RES.map });
       return;
     }
-    FP.timer = setInterval(fpReport, CFG.frameStatusMs);
-    fpReport();
+    FP.timer = setInterval(function () { fpReport(false); }, CFG.frameStatusMs);
+    fpReport(false);
   }
 
   function fpKey(e, kc) {
@@ -2329,9 +2829,14 @@
     overlayKey(e, kc);
   }
 
-  function fpReport() {
+  function fpReport(force) {
     if (!FP || !OV) return;
     var v = OV.v, cur = OV.cur, st = {};
+    st.at = Date.now();
+    st.force = !!force;
+    st.rp = OV.resumeAt > 0 || !!(cur && cur.cleared);   // resume pending / episode cleared: the top frame must not save this position
+    st.title = cur ? cur.title : '';
+    st.pd = posDebug();
     st.engine = OV.engine;
     st.auto = !!OV.auto;
     st.played = !!OV.played;
@@ -2346,8 +2851,8 @@
     st.err = v.error ? v.error.code : 0;
     st.key = cur ? cur.key : '';
     st.leaf = OV.leaf ? leafPath(OV.leaf) : null;
-    var vq = cur && cur.variants.length ? cur.variants[cur.vIdx] : null;
-    st.ql = vq ? vq.label + ' ' + (cur.vIdx + 1) + '/' + cur.variants.length : 'single';
+    st.ql = qualityText();
+    st.qd = qualityDebug();
     st.src = cur ? (cur.chosen || cur.url) : '';
     st.note = cur ? cur.note : '';
     var mg = OV.el.querySelector('.msg');
@@ -2399,7 +2904,8 @@
     var ex = fp.exit || { kind: 'closed' };
     if (ex.byTop) return;
     var msg = {
-      id: fp.id, key: info && info.key || '', t: info && isFinite(info.t) ? info.t : 0, d: info && isFinite(info.d) ? info.d : 0, results: RES.map
+      id: fp.id, key: info && info.key || '', t: info && isFinite(info.t) ? info.t : 0, d: info && isFinite(info.d) ? info.d : 0, results: RES.map,
+      played: !!(info && info.played), title: info && info.title || '', at: Date.now()
     };
     if (ex.kind === 'fail') { msg.type = 'fp-fail'; msg.reason = ex.reason; msg.manual = !!ex.manual; } else msg.type = 'fp-closed';
     sendTop(msg);
@@ -2605,7 +3111,6 @@
     L.push('engines (this stream): ' + (rl || '-'));
     if (OV) {
       var v = OV.v, cur = OV.cur;
-      var vq = cur && cur.variants.length ? cur.variants[cur.vIdx] : null;
       var fs = OV.engine === 'frame' && OV.fp ? OV.fp.st : null;
       if (OV.engine === 'frame') {
         var fp = OV.fp;
@@ -2616,12 +3121,17 @@
           L.push(' src: ' + cut(fs.src || '-', 140));
           L.push(' ' + fs.w + 'x' + fs.h + ' readyState=' + fs.rs + ' t=' + fmtTime(fs.t) + '/' + (fs.d ? fmtTime(fs.d) : '?') + ' paused=' + fs.paused +
             ' quality=' + fs.ql + (fs.dec != null ? ' decoded=' + fs.dec + ' dropped=' + fs.drop : '') + (fs.err ? ' ERROR code ' + fs.err : ''));
+          (fs.qd || []).forEach(function (x) { L.push(' ' + cut(x, 170)); });
+          if (fs.pd) L.push(' frame: ' + cut(fs.pd, 170));
+          L.push(' top: ' + cut(posDebug(), 170));
           if (fs.msg) L.push(' frame msg: ' + cut(fs.msg.replace(/\s+/g, ' '), 150));
           (fs.log || []).slice(-3).forEach(function (x) { L.push(' frame log: ' + cut(x, 140)); });
         }
       } else {
         L.push('PLAYER engine=' + (OV.engine ? engLabel(OV.engine) : '-') + (OV.auto ? '(auto)' : '(manual)') +
-          ' quality=' + (vq ? vq.label + ' ' + (cur.vIdx + 1) + '/' + cur.variants.length : 'single') + ' played=' + OV.played + ' ' + (cur ? cut(cur.note, 40) : ''));
+          ' quality=' + qualityText() + ' played=' + OV.played + ' ' + (cur ? cut(cur.note, 40) : ''));
+        qualityDebug().forEach(function (x) { L.push(' ' + cut(x, 170)); });
+        L.push(' ' + cut(posDebug(), 170));
         L.push(' src: ' + cut((cur && cur.chosen) || '-', 140));
         L.push(' ' + (v.videoWidth || 0) + 'x' + (v.videoHeight || 0) + ' readyState=' + v.readyState + ' t=' + fmtTime(v.currentTime) + '/' +
           (isFinite(v.duration) ? fmtTime(v.duration) : '?') + ' paused=' + v.paused + ' networkState=' + v.networkState);
@@ -3107,6 +3617,7 @@
 
   // Direct localStorage access (this origin only).
   function bmLocal(op, it) {
+    if (/^pos-/.test(op)) return { ok: false, error: 'no shared store' };
     var list = lsGet('bookmarks', null);
     if (!Array.isArray(list)) list = BM_SEED.slice();
     var res = { ok: true, list: list }, c, i;
@@ -3121,7 +3632,7 @@
       list = list.filter(function (b) { return bmKey(b.url) !== bmKey(it && it.url || ''); });
       res.list = list;
     }
-    if (op !== 'list') lsSet('bookmarks', list);
+    if (op === 'add' || op === 'remove') lsSet('bookmarks', list);
     return res;
   }
 
@@ -3184,7 +3695,7 @@
   var MENU = null;
   function engineOpts() { return ['auto', 'frame', 'native'].concat(avpApi() ? ['avplay'] : [], ['hlsjs']); }
   var QUALITY_OPTS = ['best', '1080', '720', '480', 'master'];
-  var QUALITY_LABEL = { best: 'Best', '1080': '1080p', '720': '720p', '480': '480p', master: 'Auto (master)' };
+  var QUALITY_LABEL = { best: 'Best (top level)', '1080': '1080p', '720': '720p', '480': '480p', master: 'Auto (ABR)' };
 
   function openMenu() {
     if (OV || MENU || !IS_TOP || !ensureHost()) return;
@@ -3228,7 +3739,7 @@
     return [
       { id: 'mode', label: 'Navigation mode', value: MODE === 'mouse' ? 'Mouse' : MODE === 'link' ? 'Links' : 'Off (page keys)', opt: true },
       { id: 'engine', label: 'Player engine', value: SETTINGS.engine === 'auto' ? 'Auto' : SETTINGS.engine === 'hlsjs' ? 'hls.js (top page)' : ENG_LABEL[SETTINGS.engine] || SETTINGS.engine, opt: true },
-      { id: 'quality', label: 'Quality', value: QUALITY_LABEL[SETTINGS.quality] || SETTINGS.quality, opt: true },
+      { id: 'quality', label: 'Default quality', value: QUALITY_LABEL[SETTINGS.quality] || SETTINGS.quality, opt: true },
       { id: 'debug', label: 'Debug panel', value: dbgOn ? 'On' : 'Off', opt: true },
       { id: 'play', label: 'Play captured stream', value: nStreams ? nStreams + ' found' : 'none yet', disabled: !nStreams },
       { id: 'test', label: 'Test streams (diagnostics)', value: TEST.running ? 'running' : TEST.order.length ? 'see debug panel' : '' },
@@ -3499,6 +4010,16 @@
 
     if (OV.listOpen) { handleListKey(kc); return; }
     OV.osdUntil = Date.now() + CFG.osdMs;
+    // The same press can arrive twice (the iframe's own key event and the top frame's forwarded copy): act once.
+    if (!rep && (kc === K.ENTER || kc === K.SPACE || kc === K.PLAYPAUSE || kc === K.PLAY || kc === K.PAUSE || kc === K.STOP)) {
+      var nowK = Date.now();
+      if (OV.lastKey && OV.lastKey.kc === kc && nowK - OV.lastKey.at < 250) return;
+      OV.lastKey = { kc: kc, at: nowK };
+    }
+    if (OV.resumePrompt && !rep) {   // "Resume from ...?": resume is the default, Back starts over, OK confirms
+      if (kc === K.BACK || kc === K.ESC) { startOver(); return; }
+      if (kc === K.ENTER) { hideResumePrompt(); return; }
+    }
     switch (kc) {
       case K.ENTER:
         if (rep) break;
@@ -3515,7 +4036,7 @@
         if (!OV.v.paused) togglePlay();
         break;
       case K.STOP:
-        closePlayer();
+        pausePlayer();
         break;
       case K.LEFT: scrubMove(-1, 0, rep); break;
       case K.RIGHT: scrubMove(1, 0, rep); break;
@@ -3527,6 +4048,7 @@
       case K.PREV:
         if (!rep && OV.leaf) {
           var n = nextLeaf(OV.leaf, kc === K.NEXT ? 1 : -1);
+          if (n && kc === K.NEXT) savePos(true, true);   // moving on: this episode counts as watched
           if (n) playLeaf(n); else flashOv(kc === K.NEXT ? 'No next episode' : 'No previous episode');
         }
         break;
@@ -3550,9 +4072,12 @@
     if (OV) ovRender();
   }
 
-  function flashOv(text) {
+  function flashOv(text, ms) {
+    if (!OV) return;
+    var tok = ++OV.flashTok;
     setMsg(text, true);
-    setTimeout(function () { if (OV && !OV.stuck && !OV.v.error) setMsg(''); }, 1500);
+    OV.osdUntil = Math.max(OV.osdUntil, Date.now() + (ms || 1500));
+    setTimeout(function () { if (OV && OV.flashTok === tok && !OV.stuck && !OV.v.error) setMsg(''); }, ms || 1500);
   }
 
   var FR = { mouse: false };   // frames: top frame is in mouse mode (so arrows / OK are forwarded)
@@ -3670,7 +4195,15 @@
       if (r && (r.name === 'AbortError' || /interrupted by a call to pause|The play\(\) request/i.test(String(r.message || r)))) return;
       err('unhandledrejection', r);
     });
-    G.addEventListener('pagehide', function () { if (OV) savePos(true); });
+    var saveNow = function () {
+      if (!OV) return;
+      savePos(true);
+      if (FP) fpReport(true);
+      else if (OV.fp && OV.fp.st) { var ls = OV.fp.st; if (ls.key && ls.t > 0 && ls.played && !ls.rp) posSave(ls.key, ls.t, ls.d, ls.title, false, ls.at); }
+    };
+    G.addEventListener('pagehide', saveNow);
+    G.addEventListener('beforeunload', saveNow);
+    D.addEventListener('visibilitychange', function () { if (D.hidden) saveNow(); });
 
     var started = false;
     var startObs = function () { if (started || !D.documentElement) return; started = true; try { hookObservers(); } catch (e) {} };

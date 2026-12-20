@@ -11,6 +11,11 @@
   site) talks to this page through a hidden iframe and postMessage. Only messages shaped like
   { tbp: 1, kind: 'bm', op: 'list' | 'add' | 'remove', id: <string>, item: { url, title, icon } }
   are answered, with { tbp: 1, kind: 'bm-res', id, ok, list, added? }. The same list is shown on the start page.
+
+  The same page keeps the resume positions of the player (one record per episode, shared by the top frame and the
+  player iframe): { tbp: 1, kind: 'bm', op: 'pos-get', id, item: { key } } -> res.pos (record or null) and
+  { op: 'pos-put', item: { key, rec: { pos, dur, updatedAt, title, cleared } } }. The record with the newest
+  updatedAt always wins, so a late write of an older position never replaces a newer one.
 -->
 <script>
 (function () {
@@ -26,6 +31,36 @@
     return SEED.slice();
   }
   function save(list) { try { localStorage.setItem(KEY, JSON.stringify(list)); } catch (e) {} }
+  var POS_KEY = 'tbp.pos2';
+  function posAll() {
+    try { var o = JSON.parse(localStorage.getItem(POS_KEY)); if (o && typeof o === 'object') return o; } catch (e) {}
+    return {};
+  }
+  function posCleanRec(r) {
+    if (!r || typeof r !== 'object' || typeof r.updatedAt !== 'number' || !isFinite(r.updatedAt)) return null;
+    return { pos: +r.pos > 0 ? Math.floor(r.pos) : 0, dur: +r.dur > 0 ? Math.floor(r.dur) : 0, updatedAt: r.updatedAt,
+      title: typeof r.title === 'string' ? r.title.slice(0, 120) : '', cleared: !!r.cleared };
+  }
+  function posOp(m) {
+    var res = { tbp: 1, kind: 'bm-res', id: m.id, ok: true }, it = m.item, key = it && typeof it.key === 'string' && it.key.length <= 400 ? it.key : '';
+    if (!key) { res.ok = false; res.error = 'bad key'; return res; }
+    var all = posAll();
+    if (m.op === 'pos-get') { res.pos = all[key] || null; return res; }
+    var rec = posCleanRec(it.rec);
+    if (!rec) { res.ok = false; res.error = 'bad record'; return res; }
+    var cur = all[key];
+    if (!cur || cur.updatedAt <= rec.updatedAt) {
+      all[key] = rec;
+      var keys = Object.keys(all);
+      if (keys.length > 300) {
+        keys.sort(function (a, b) { return (all[a].updatedAt || 0) - (all[b].updatedAt || 0); });
+        for (var i = 0; i < keys.length - 250; i++) delete all[keys[i]];
+      }
+      try { localStorage.setItem(POS_KEY, JSON.stringify(all)); } catch (e) { res.ok = false; res.error = 'storage'; }
+    }
+    res.pos = all[key] || null;
+    return res;
+  }
   function sameUrl(a, b) { return String(a).split('#')[0] === String(b).split('#')[0]; }
 
   function clean(it) {
@@ -42,6 +77,10 @@
     var m = e.data;
     if (!m || typeof m !== 'object' || m.tbp !== 1 || m.kind !== 'bm') return;
     if (typeof m.id !== 'string' || m.id.length > 64 || typeof m.op !== 'string') return;
+    if (m.op === 'pos-get' || m.op === 'pos-put') {
+      try { e.source.postMessage(posOp(m), e.origin && e.origin !== 'null' ? e.origin : '*'); } catch (x) {}
+      return;
+    }
     var res = { tbp: 1, kind: 'bm-res', id: m.id, ok: true }, list = load(), c, i;
     if (m.op === 'add') {
       c = clean(m.item);

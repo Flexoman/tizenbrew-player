@@ -15,8 +15,11 @@ usable with a remote control:
 Why: on some TVs (tested: Q70BA, Tizen 6.5) web players built on hls.js / MSE freeze with the playhead stuck, and
 Playerjs on a TV user agent hands the native player a master playlist plus an ad `<video>` and freezes too. A plain
 native `<video>` on the highest-quality media playlist plays smoothly in the Samsung browser, but **not** in
-TizenBrew's webview (see [Findings on the TV](#findings-on-the-tv)). So the module first tries to play inside the
-embed's own iframe with hls.js, and lets you switch engines when a given TV or webview behaves differently.
+TizenBrew's webview (see [Findings on the TV](#findings-on-the-tv)). What does work on Tizen 6.5 inside TizenBrew
+is the **`frame` engine**: hls.js running inside the source iframe itself (verified on the TV with hls.js 1.5.20 in
+the ashdi iframe: `readyState` 4, time advancing, resume working, no errors). So the module plays there first, at the
+**highest quality by default** (see [Quality](#quality)), and lets you switch engines when a given TV or webview
+behaves differently.
 
 ## Install
 
@@ -64,7 +67,7 @@ browser's `localStorage` (global, except the navigation mode, which is per site)
 | --- | --- |
 | Navigation mode | Mouse / Links / Off (page keys: the module does not touch arrows and OK, for sites with their own TV UI) |
 | Player engine | Auto (the last engine that worked on this site, otherwise `frame` first, then native, then hls.js) / frame / native / hls.js (top page) / AVPlay (only listed when a page exposes `webapis.avplay`). A fixed choice does not fall back when the engine merely fails (an engine that is not available is still skipped) |
-| Quality | Best / 1080 / 720 / 480 / Auto (master playlist: the engine chooses). Used when a stream opens |
+| Default quality | Best (the top level, the default) / 1080p / 720p / 480p / Auto (ABR). Used when a stream opens; Green in the player changes it too (see [Quality](#quality)) |
 | Debug panel | On / Off |
 | Play captured stream | Lists the streams found on the page |
 | Test streams (diagnostics) | Plays a public test stream at top level, natively and then through hls.js, and reports the result in the debug panel (see [Test streams](#test-streams)) |
@@ -79,24 +82,35 @@ press OK to open the menu.
 
 | Key | Action |
 | --- | --- |
-| OK | Play / pause. While scrubbing: seek to the marker |
+| OK | Play / pause (toggles whenever the scrub marker is not active; the same in the `frame` engine, where the key is forwarded to the iframe and a press that arrives twice counts once). While paused a big pause icon stays in the middle and the OSD (progress bar, time, title) stays visible; after resuming a play icon shows briefly and the OSD hides after about 3 s. While scrubbing: seek to the marker |
+| Play, Pause, Play/Pause (media keys) | Play (only when paused), pause (only when playing), toggle. **Stop** pauses and shows the OSD (it no longer closes the player; Back does) |
+| OK / Back in the first 5 s | When the player resumed a saved position it shows "Resume from 41:20? OK = resume, Back = start over". Resume is the default (no key needed); OK dismisses the hint, Back jumps to 0:00 and forgets the saved position |
 | Left / Right | **Scrub**: move a marker on the progress bar by 10 s per press; held, the step grows (30 s, 1 min, 2 min). Playback goes on, nothing is seeked yet. The target time and the difference to the current time are shown above the marker |
 | Up / Down | Scrub 5 minutes back / forward |
 | OK (while scrubbing) | Seek to the marker (about 2 s later the scrub display hides) |
 | Back (while scrubbing) | Cancel the scrub, no seek. A second Back closes the player. No key for 5 s also cancels |
 | Rewind / Fast forward | Immediate -30 s / +30 s |
 | Track previous / next | Previous / next episode |
-| Green | Quality: cycle the variants (the last entry is the master playlist). Works in every engine, also inside the frame engine |
+| Green | Quality: cycle **1080p -> 720p -> 480p -> Auto -> 1080p ...** (every level of the stream, best first, then Auto). The OSD names the result, for example `Quality: 1080p (1920x800, 2.1 Mbps)` or `Quality: Auto (now 720p)`. hls.js switches seamlessly (`hls.currentLevel`, no reload); the other engines reload the variant at the same position. The choice is saved as the default quality. Works in every engine, also inside the frame engine |
 | Yellow | Engine: frame -> native -> hls.js (+ AVPlay when available). An engine that is not available says so and the cycle goes on. Inside the frame engine Yellow switches hls.js <-> native in the frame, and one more press hands the stream to the top page's native engine |
 | Blue | Episode list (D-pad navigable; OK plays; Left/Back goes up a level; Blue or Green closes it) |
 | Red, or `0` | Debug panel |
-| Back / Stop | Close the player |
+| Back | Close the player (the position is saved first) |
 
 The progress bar is also clickable with a desktop mouse (seeks immediately).
 
-Resume: the position is stored per stream (`localStorage`, key without token-like URL segments). Reopening the
-same stream continues where it stopped. For playlists the last played episode is remembered and started again.
-Playlists (Playerjs JSON with seasons, episodes and voices) continue with the next episode when one ends.
+Resume: one record per episode, `{pos, dur, updatedAt, title}`, under a key that is the same for every quality,
+engine and frame (the quality segment, the token and everything after `/hls/` are dropped, so `.../hls/1080/<token>/index.m3u8`
+and the master `.../hls/<token>/index.m3u8` both give `ashdi.vip/video20/3/new/s_3_ep_3_301577`). It is stored in the
+shared store page (the bookmarks iframe, so the top page and the player iframe see the same value) and in the local
+storage as a fallback. **The newest `updatedAt` always wins**; an older writer can never replace a newer position. The
+position is read once when an episode opens and applied once (when the media is ready); quality and engine
+switches continue from the current position, never from the stored one. It is saved about every 5 s while playing,
+immediately on pause and after a seek, on close/Back, on `pagehide` / `visibilitychange` / `beforeunload`, and (frame
+engine) whenever the iframe reports to the top page. An episode within its last 2 minutes counts as finished and
+its position is cleared, as it is when you press Next episode or choose "start over". For playlists the last played
+episode is remembered and started again. Playlists (Playerjs JSON with seasons, episodes and voices) continue
+with the next episode when one ends.
 
 ## Engines and quality
 
@@ -112,9 +126,35 @@ progress for 15 s, is replaced by the next one; the text on screen says which en
 skipped silently when the stream was found in the top page itself (no player iframe). An engine that played for a
 couple of seconds becomes the default for that site. Changing quality or engine reloads at the same position.
 
-Quality list: the variants of the master playlist (highest first) plus the master itself as the last entry. For
-hosts with `.../hls/<height>/<token>/index.m3u8` paths (ashdi) the module also probes the 1080, 720 and 480 paths,
-because their masters are sometimes degraded.
+### Quality
+
+**The default is the best level**, everywhere, and nothing lowers it silently except a real stall (below).
+
+- **hls.js (frame engine, and the top page)** loads the **master playlist**, so it knows every level, and forces the
+  top level at start: on `MANIFEST_PARSED` it picks the highest level (by nominal size: 1920x800 is "1080p",
+  854x356 is "480p"; the width class counts, because letterboxed films are cropped) and sets `startLevel`,
+  `currentLevel` and `nextLevel` to it with `autoLevelCapping = -1`. A manual level switches ABR **off**, so hls.js never
+  downswitches on its own bandwidth guesses (this fixes the 480p-only playback seen with v0.3.0, where hls.js started
+  at its default 500 kbit/s estimate). `capLevelToPlayerSize` is off. Only **Auto** leaves ABR on, with
+  `abrEwmaDefaultEstimate` raised to 5 Mbit/s so it starts high.
+- **Green** cycles 1080p, 720p, 480p, Auto and back (all levels of the stream, then Auto). The choice becomes the
+  default quality (the Yellow menu item "Default quality" is the same setting: Best / 1080p / 720p / 480p / Auto).
+- **Safety net (fixed level only, never in Auto).** If the playhead is stuck for 4 s with `readyState < 3` while playing,
+  or the MSE stall detector fires, or hls.js reports 3 `bufferStalledError` within 30 s, or no data arrives for 15 s
+  at the start, the player steps **down one level** by itself, shows `1080p stalled -> 720p` on the OSD, logs it, and
+  remembers per stream host the highest level that is known to play (`localStorage` key `tbp.lvl`): the next start with
+  the "Best" default begins there. After 60 s of smooth playback at a level above that cap the cap is raised (or removed
+  at the top level), and an explicit Green pick overrides it. It never steps **up** by itself. A paused video, a seek
+  or a scrub is never counted as a stall. If hls.js falls back to a lower level by itself because segments time out,
+  that is adopted and reported the same way.
+- When the master playlist is degraded (an ashdi master that lists fewer qualities than the host really serves, found
+  by probing the `.../hls/1080|720|480/...` paths), hls.js plays the chosen variant and a quality change reloads it at
+  the same position; the native engines always work this way.
+- The debug panel shows `level i/n WxH bitrate`, `ABR on/off`, the host cap and every automatic downswitch.
+
+Quality list outside hls.js' level mode: the variants of the master playlist (highest first) plus the master itself as
+the last entry. For hosts with `.../hls/<height>/<token>/index.m3u8` paths (ashdi) the module also probes the 1080,
+720 and 480 paths, because their masters are sometimes degraded.
 
 ### The frame engine
 
@@ -140,7 +180,8 @@ refused (`fragLoadError`), and the native `<video>` fails in this webview. The s
    engine.
 
 In-frame engines: hls.js first (config for the TV: worker on, `maxBufferLength` 30, `maxMaxBufferLength` 60,
-`backBufferLength` 30, start level = chosen quality), then native `<video>` in the frame. **MSE stall detection:** if
+`backBufferLength` 30, master playlist with the default level forced, see [Quality](#quality)), then native `<video>`
+in the frame. **MSE stall detection:** if
 the playhead does not move for 4 s while `readyState >= 3` and the video is not paused, it is logged as
 `MSE stall` (with buffered range and decoded frames) in the debug panel, `recoverMediaError()` is tried once, and
 the second stall switches to native-in-frame. The same detector runs for hls.js in the top page.
@@ -159,6 +200,12 @@ Measured on a Q70BA (Tizen 6.5) inside TizenBrew v2.0.5, user agent
   `Cannot redefine property: _type` inside the site's own scripts, so the module no longer injects it; it only
   probes the existing `window.webapis`. (Samsung docs: AVPlay needs the packaged-app `webapis.js` and a plugin
   object, TizenBrew's UI app has them, a remote site does not.)
+- **v0.3.0 result: the `frame` engine plays.** hls.js 1.5.20 inside the ashdi iframe plays in TizenBrew's webview
+  (`readyState` 4, time advancing, resume works, no errors), while native `<video>` (top page and in-frame) gives
+  `MEDIA_ERR_DECODE` and hls.js in the top page gives `fragLoadError` (CORS), as expected. It first ran at 854x356
+  because hls.js started its ABR from the master at the lowest level; v0.4.0 forces the top level instead.
+  `iframe fetch ... Failed to fetch` in the log is the top page's own attempt to read the cross-origin iframe, refused by
+  CORS: an informational line, nothing is wrong.
 - **Native HLS fails in TizenBrew's UWE webview** (`MEDIA_ERR_DECODE: PIPELINE_ERROR_DECODE`) for the master and
   for the 1080, 720 and 480 variants, although `canPlayType` says `maybe` and the Samsung built-in browser (same
   Chromium 108, but not UWE) plays the same URL.
@@ -193,7 +240,7 @@ per-site list and the quick menu / debug panel say so (`bookmarks: this site onl
 - Remove: Red in the bookmark list, or the x button next to a tile on the start page.
 - A fresh list contains uakino.best. Tiles saved by version 0.1.x are carried over on first run.
 - Privacy note: any web page can read and change the list (it is only addresses) by sending the same messages to the
-  store page.
+  store page. The same page also holds the resume positions (stream key, time, title), readable the same way.
 - A dedicated Home key is not provided. Keys other than the ones in `package.json` must be registered through
   TizenBrew, and TizenBrew registers the whole list without error handling, so one key name the TV does not
   support would stop the module from launching.
@@ -247,7 +294,9 @@ Large monospace text covering the screen: version, navigation mode, bookmark sto
 captured streams; **per-engine results for the current stream** (for example
 `frame-hlsjs: stall@0.1 | frame-native: plays 1920x800 | native: decode err 3 | hlsjs-top: fragLoadError`);
 the player (engine, quality, `videoWidth x videoHeight`, `readyState`, time, decoded and dropped frames; for the
-frame engine the state reported by the iframe, the cover rectangle and the iframe's log tail); the last test
+frame engine the state reported by the iframe, the cover rectangle and the iframe's log tail); the quality state
+(`level i/n WxH bitrate`, ABR on/off, the default and the per-host cap, automatic downswitches); the resume state (key,
+stored position and when it was updated, last save and where it went, the position that was applied); the last test
 streams result; the last errors; page script errors that are not ours (with file:line, and `[run from tbp.js:N]`
 when one of the module's synthetic pointer events triggered the site's handler); the log.
 
@@ -267,8 +316,11 @@ when one of the module's synthetic pointer events triggered the site's handler);
   send the debug panel text and the **Test streams** result.
 - **hls.js (top page) says network error on the first segment**: the host does not allow the page's origin (CORS).
   Use the `frame` engine.
-- **Picture stalls at some point**: after 9 s without progress the OSD says so. Green switches quality, Yellow
-  the engine.
+- **Picture stalls at some point**: on a fixed quality the player steps down one level by itself after 4 s
+  (`1080p stalled -> 720p`, see [Quality](#quality)); otherwise after 9 s without progress the OSD says so. Green
+  switches quality, Yellow the engine.
+- **Playback starts at an unexpected position**: the debug panel's resume lines show the key, the stored position
+  and when it was last saved. Back during the first 5 s ("Resume from ...?") starts over and forgets the position.
 - **Pointer is in the way or arrows do nothing on a site with its own TV interface**: Green switches to Links mode;
   the quick menu can switch navigation off (the site gets the keys).
 - **Back leaves the page instead of closing something**: Back is `history.back()` when no overlay is open.
@@ -280,7 +332,7 @@ same unversioned base. jsDelivr resolves an unversioned GitHub URL to the **late
 without tags falls back to the default branch. Therefore, to publish an update:
 
 1. Bump `version` in `package.json` and `TBP_VERSION` in `tbp.js`.
-2. Commit, push, then tag and push the tag: `git tag v0.3.1 && git push origin v0.3.1`.
+2. Commit, push, then tag and push the tag: `git tag v0.4.1 && git push origin v0.4.1`.
 3. Purge jsDelivr's cached "latest" resolution (the CDN keeps it for hours):
 
    ```
