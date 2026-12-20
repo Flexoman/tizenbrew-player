@@ -22,33 +22,54 @@
   a.tile:focus, button:focus, input:focus { outline: 4px solid #ffb300; }
   .keys { font-size: 22px; line-height: 1.7; color: #bbb; }
   .keys b { color: #fff; }
+  table.legend { border-collapse: collapse; font-size: 22px; color: #ccc; }
+  table.legend th { text-align: left; color: #ffb300; font-weight: normal; padding: 4px 28px 4px 0; }
+  table.legend td { padding: 4px 28px 4px 0; vertical-align: top; }
+  table.legend td:first-child { color: #fff; white-space: nowrap; }
+  a.tile img { width: 28px; height: 28px; margin-right: 12px; vertical-align: middle; border-radius: 6px; }
+  .empty { font-size: 22px; color: #888; }
 </style>
 </head>
 <body>
 <h1>TV Player</h1>
 <div id="status" class="status"></div>
 
+<h2>Bookmarks</h2>
+<div class="tiles" id="marks"></div>
+<div class="empty" id="marksEmpty" style="display:none">No bookmarks yet. Open a site, press <b>Yellow</b> and choose "Add this page to bookmarks".</div>
+
 <h2>Sites</h2>
-<div class="tiles" id="tiles">
-  <div class="item"><a class="tile" href="https://uakino.best/"><b>UAKino</b><span>uakino.best</span></a></div>
-  <div class="item"><a class="tile" href="test.html"><b>Test player</b><span>playlist demo, no site needed</span></a></div>
-</div>
-<div class="tiles" id="custom"></div>
+<div class="tiles" id="tiles"></div>
 
 <h2>Open any address</h2>
 <div>
   <input id="url" type="text" placeholder="example.com/movie" autocomplete="off" autocapitalize="none">
   <button id="go">Open</button>
-  <button id="save">Save as tile</button>
+  <button id="save">Add to bookmarks</button>
 </div>
 
 <h2>Keys</h2>
-<div class="keys">
-  <b>Arrows</b> move focus, <b>OK</b> clicks, <b>Back</b> goes back.<br>
-  <b>OK</b> while the amber toast "play in TV player" is visible, or <b>Blue</b> at any time: open the native player.<br>
-  In the player: <b>OK</b> play/pause, <b>Left/Right</b> 10 s, <b>Up/Down</b> 1 min, <b>Green</b> episode list, <b>Yellow</b> quality, <b>Back</b> close.<br>
-  <b>Yellow</b> on a page: toggle D-pad navigation. <b>Red</b> (or 0): debug panel.
-</div>
+<table class="legend">
+  <tr><th colspan="2">On a page</th></tr>
+  <tr><td>Arrows</td><td>Mouse mode (default): move the on-screen pointer; hold to speed up; at the top or bottom edge they scroll. Links mode: jump between links. Typing in a field: Left/Right move the caret, Up/Down leave the field</td></tr>
+  <tr><td>OK</td><td>Click at the pointer (Links mode: click the focused link). While the amber toast "play in TV player" is visible: open the player</td></tr>
+  <tr><td>Back</td><td>Go back (first leaves a text field)</td></tr>
+  <tr><td>Green (or 1)</td><td>Switch Mouse / Links mode</td></tr>
+  <tr><td>Yellow</td><td>Quick menu: navigation mode, default engine and quality, debug panel, captured streams, bookmarks, Home</td></tr>
+  <tr><td>Blue</td><td>Open the player for the latest captured stream</td></tr>
+  <tr><td>Red (or 0)</td><td>Debug panel</td></tr>
+  <tr><th colspan="2">In the player</th></tr>
+  <tr><td>OK</td><td>Play / pause (while scrubbing: seek to the marker)</td></tr>
+  <tr><td>Left / Right</td><td>Scrub: move the marker on the progress bar by 10 s (hold: 30 s, 1 min, 2 min per step). Playback continues until you press OK</td></tr>
+  <tr><td>Up / Down</td><td>Scrub by 5 minutes back / forward</td></tr>
+  <tr><td>Back (while scrubbing)</td><td>Cancel the scrub (a second Back closes the player). No key for 5 s also cancels</td></tr>
+  <tr><td>Rewind / Fast forward</td><td>Immediate -30 s / +30 s</td></tr>
+  <tr><td>Green</td><td>Quality: cycle the variants (the last entry is the master playlist)</td></tr>
+  <tr><td>Yellow</td><td>Engine: native, AVPlay, hls.js (auto fallback when the first one fails)</td></tr>
+  <tr><td>Blue</td><td>Episode list</td></tr>
+  <tr><td>Red (or 0)</td><td>Debug panel</td></tr>
+  <tr><td>Back / Stop</td><td>Close the player</td></tr>
+</table>
 
 <script>
 (function () {
@@ -67,46 +88,90 @@
     if (window.__tbp || ++polls > 15) clearInterval(pollTimer);
   }, 700);
 
-  function normalise(s) {
-    s = (s || '').replace(/^\s+|\s+$/g, '');
-    if (!s) return '';
-    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = 'https://' + s;
-    return s;
+  var KEY = 'tbp.bookmarks';
+  var SEED = [{ title: 'UAKino', url: 'https://uakino.best/', icon: '' }];
+  var DEFAULT_SITES = [
+    { title: 'UAKino', url: 'https://uakino.best/', note: 'uakino.best' },
+    { title: 'Test player', url: 'test.html', note: 'playlist demo, no site needed' }
+  ];
+
+  // Bookmarks live in this origin's localStorage; the module reads and writes them through store.html.
+  function load() {
+    try {
+      var a = JSON.parse(localStorage.getItem(KEY));
+      if (Array.isArray(a)) return a;
+    } catch (e) {}
+    // First run: seed, and carry over tiles saved by version 0.1.x.
+    var list = SEED.slice();
+    try {
+      var old = JSON.parse(localStorage.getItem('tbp.sites') || '[]');
+      old.forEach(function (o) {
+        if (o && o.url && !list.some(function (b) { return b.url === o.url; })) list.push({ title: o.title || o.url, url: o.url, icon: '' });
+      });
+    } catch (e) {}
+    return list;
   }
-  function load() { try { return JSON.parse(localStorage.getItem('tbp.sites') || '[]'); } catch (e) { return []; } }
-  function store(list) { try { localStorage.setItem('tbp.sites', JSON.stringify(list)); } catch (e) {} }
+  function store(list) { try { localStorage.setItem(KEY, JSON.stringify(list)); } catch (e) {} }
+
+  function tile(title, url, note, icon) {
+    var a = document.createElement('a');
+    a.className = 'tile';
+    a.href = url;
+    var b = document.createElement('b');
+    if (icon) {
+      var img = document.createElement('img');
+      img.src = icon;
+      img.alt = '';
+      img.onerror = function () { if (img.parentNode) img.parentNode.removeChild(img); };
+      b.appendChild(img);
+    }
+    b.appendChild(document.createTextNode(title));
+    var sp = document.createElement('span');
+    sp.textContent = note;
+    a.appendChild(b);
+    a.appendChild(sp);
+    return a;
+  }
 
   function render() {
-    var box = $('custom');
+    var marks = load(), box = $('marks');
     box.innerHTML = '';
-    load().forEach(function (site, i) {
+    $('marksEmpty').style.display = marks.length ? 'none' : 'block';
+    marks.forEach(function (m, i) {
       var item = document.createElement('div');
       item.className = 'item';
-      var a = document.createElement('a');
-      a.className = 'tile';
-      a.href = site.url;
-      var b = document.createElement('b');
-      b.textContent = site.title;
-      var sp = document.createElement('span');
-      sp.textContent = site.url;
-      a.appendChild(b);
-      a.appendChild(sp);
+      var host = m.url.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split('/')[0];
+      item.appendChild(tile(m.title, m.url, host, m.icon));
       var x = document.createElement('button');
       x.className = 'x';
       x.textContent = '\u00D7';
-      x.title = 'Remove';
+      x.title = 'Remove bookmark';
       x.addEventListener('click', function () {
         var l = load();
         l.splice(i, 1);
         store(l);
         render();
       });
-      item.appendChild(a);
       item.appendChild(x);
       box.appendChild(item);
     });
+    var sites = $('tiles');
+    sites.innerHTML = '';
+    DEFAULT_SITES.forEach(function (s) {
+      if (marks.some(function (m) { return m.url === s.url; })) return;
+      var item = document.createElement('div');
+      item.className = 'item';
+      item.appendChild(tile(s.title, s.url, s.note, ''));
+      sites.appendChild(item);
+    });
   }
 
+  function normalise(s) {
+    s = (s || '').replace(/^\s+|\s+$/g, '');
+    if (!s) return '';
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = 'https://' + s;
+    return s;
+  }
   function go() {
     var u = normalise($('url').value);
     if (u) location.href = u;
@@ -118,7 +183,7 @@
     if (!u) return;
     var host = u.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split('/')[0];
     var l = load();
-    l.push({ title: host, url: u });
+    if (!l.some(function (b) { return b.url === u; })) l.push({ title: host, url: u, icon: '' });
     store(l);
     $('url').value = '';
     render();

@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TV Player - bookmark store</title>
+<meta name="robots" content="noindex">
+</head>
+<body>
+<!--
+  Bookmark store for the TV Player TizenBrew module. localStorage is per origin, so the module (running on any
+  site) talks to this page through a hidden iframe and postMessage. Only messages shaped like
+  { tbp: 1, kind: 'bm', op: 'list' | 'add' | 'remove', id: <string>, item: { url, title, icon } }
+  are answered, with { tbp: 1, kind: 'bm-res', id, ok, list, added? }. The same list is shown on the start page.
+-->
+<script>
+(function () {
+  var KEY = 'tbp.bookmarks';
+  var SEED = [{ title: 'UAKino', url: 'https://uakino.best/', icon: '' }];
+  var MAX = 100;
+
+  function load() {
+    try {
+      var a = JSON.parse(localStorage.getItem(KEY));
+      if (Array.isArray(a)) return a;
+    } catch (e) {}
+    return SEED.slice();
+  }
+  function save(list) { try { localStorage.setItem(KEY, JSON.stringify(list)); } catch (e) {} }
+  function sameUrl(a, b) { return String(a).split('#')[0] === String(b).split('#')[0]; }
+
+  function clean(it) {
+    if (!it || typeof it !== 'object' || typeof it.url !== 'string' || it.url.length > 1500) return null;
+    if (!/^https?:\/\//i.test(it.url)) return null;
+    var host;
+    try { host = new URL(it.url).hostname; } catch (e) { return null; }
+    var title = typeof it.title === 'string' ? it.title.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+    var icon = typeof it.icon === 'string' && /^https?:\/\//i.test(it.icon) && it.icon.length <= 1000 ? it.icon : '';
+    return { title: title || host, url: it.url, icon: icon };
+  }
+
+  window.addEventListener('message', function (e) {
+    var m = e.data;
+    if (!m || typeof m !== 'object' || m.tbp !== 1 || m.kind !== 'bm') return;
+    if (typeof m.id !== 'string' || m.id.length > 64 || typeof m.op !== 'string') return;
+    var res = { tbp: 1, kind: 'bm-res', id: m.id, ok: true }, list = load(), c, i;
+    if (m.op === 'add') {
+      c = clean(m.item);
+      if (!c) { res.ok = false; res.error = 'bad bookmark'; }
+      else {
+        for (i = 0; i < list.length; i++) if (sameUrl(list[i].url, c.url)) break;
+        res.added = i >= list.length;
+        if (res.added) list.push(c); else list[i] = c;
+        if (list.length > MAX) list.shift();
+        save(list);
+      }
+    } else if (m.op === 'remove') {
+      var url = m.item && typeof m.item.url === 'string' ? m.item.url : '';
+      list = list.filter(function (b) { return !sameUrl(b.url, url); });
+      save(list);
+    } else if (m.op !== 'list') {
+      res.ok = false;
+      res.error = 'unknown op';
+    }
+    res.list = list;
+    try { e.source.postMessage(res, e.origin && e.origin !== 'null' ? e.origin : '*'); } catch (x) {}
+  }, false);
+})();
+</script>
+</body>
+</html>
