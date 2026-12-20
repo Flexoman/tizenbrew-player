@@ -6,16 +6,17 @@ usable with a remote control:
 - **Mouse mode (default).** An on-screen pointer moved by the arrow keys, OK clicks. Hold a key to speed up, the
   pointer scrolls the page at the top and bottom edge. A link-by-link mode is available too.
 - **Switchable HLS player.** It captures the `.m3u8` stream (or a Playerjs playlist) used by the page and plays it
-  in an overlay with a choice of engine (native `<video>`, Samsung AVPlay, hls.js) and quality, with automatic
-  fallback when an engine fails. Scrub-to-seek on the progress bar.
+  with a choice of engine (`frame`: a player inside the embed's own iframe; native `<video>`; hls.js) and quality,
+  with automatic fallback when an engine fails. Scrub-to-seek on the progress bar.
 - **Bookmarks and a quick menu.** TizenBrew's webview has no browser bookmarks, so the module brings its own.
 - **Works on more than one site.** Any page whose player loads an `.m3u8` is covered, including players embedded
   in cross-origin iframes (uakino.best with its ashdi.vip player is the reference case).
 
 Why: on some TVs (tested: Q70BA, Tizen 6.5) web players built on hls.js / MSE freeze with the playhead stuck, and
 Playerjs on a TV user agent hands the native player a master playlist plus an ad `<video>` and freezes too. A plain
-native `<video>` on the highest-quality media playlist plays smoothly in the TV's browser, so the module starts
-there and lets you switch when a given TV or webview behaves differently.
+native `<video>` on the highest-quality media playlist plays smoothly in the Samsung browser, but **not** in
+TizenBrew's webview (see [Findings on the TV](#findings-on-the-tv)). So the module first tries to play inside the
+embed's own iframe with hls.js, and lets you switch engines when a given TV or webview behaves differently.
 
 ## Install
 
@@ -62,10 +63,11 @@ browser's `localStorage` (global, except the navigation mode, which is per site)
 | Item | Meaning |
 | --- | --- |
 | Navigation mode | Mouse / Links / Off (page keys: the module does not touch arrows and OK, for sites with their own TV UI) |
-| Player engine | Auto (last engine that worked on this site, native first, then fallback) / native / AVPlay / hls.js. A fixed choice disables the automatic fallback |
+| Player engine | Auto (the last engine that worked on this site, otherwise `frame` first, then native, then hls.js) / frame / native / hls.js (top page) / AVPlay (only listed when a page exposes `webapis.avplay`). A fixed choice does not fall back when the engine merely fails (an engine that is not available is still skipped) |
 | Quality | Best / 1080 / 720 / 480 / Auto (master playlist: the engine chooses). Used when a stream opens |
 | Debug panel | On / Off |
 | Play captured stream | Lists the streams found on the page |
+| Test streams (diagnostics) | Plays a public test stream at top level, natively and then through hls.js, and reports the result in the debug panel (see [Test streams](#test-streams)) |
 | Add this page to bookmarks | Stores title and address |
 | Bookmarks | OK opens, Red removes the highlighted one |
 | Home (start page) | Opens the start page |
@@ -84,8 +86,8 @@ press OK to open the menu.
 | Back (while scrubbing) | Cancel the scrub, no seek. A second Back closes the player. No key for 5 s also cancels |
 | Rewind / Fast forward | Immediate -30 s / +30 s |
 | Track previous / next | Previous / next episode |
-| Green | Quality: cycle the variants (the last entry is the master playlist) |
-| Yellow | Engine: native -> AVPlay -> hls.js. An engine that is not available says so and the cycle goes on |
+| Green | Quality: cycle the variants (the last entry is the master playlist). Works in every engine, also inside the frame engine |
+| Yellow | Engine: frame -> native -> hls.js (+ AVPlay when available). An engine that is not available says so and the cycle goes on. Inside the frame engine Yellow switches hls.js <-> native in the frame, and one more press hands the stream to the top page's native engine |
 | Blue | Episode list (D-pad navigable; OK plays; Left/Back goes up a level; Blue or Green closes it) |
 | Red, or `0` | Debug panel |
 | Back / Stop | Close the player |
@@ -100,38 +102,83 @@ Playlists (Playerjs JSON with seasons, episodes and voices) continue with the ne
 
 | Engine | What it is | Notes |
 | --- | --- | --- |
-| `native` | Plain `<video src=...>` on the chosen variant. | The TV's own HLS pipeline. No CORS limits. First choice |
-| `avplay` | Samsung AVPlay (`webapis.avplay`) drawing on the hardware video plane behind the page. | Only when `webapis` is reachable from the page (see below) |
-| `hlsjs` | hls.js 1.5.20 (loaded from jsDelivr on first use) over MSE. | Needs a CORS-enabled stream; it runs in the top page, so a stream that only allows its own embed origin cannot be fetched |
+| `frame` | The player runs **inside the iframe that owns the stream** (for uakino: the `ashdi.vip/vod/...` iframe), with hls.js over MSE (or native `<video>` there, Yellow). | First choice. Segment requests carry the embed's own origin, so hosts that allow only that origin (CORS) work. Needs the module script to run inside that iframe (TizenBrew injects it into every frame) |
+| `native` | Plain `<video src=...>` on the chosen variant, in the top page. | The webview's own HLS pipeline. No CORS limits. Fails with `PIPELINE_ERROR_DECODE` in TizenBrew's webview (see findings) |
+| `hlsjs` | hls.js 1.5.20 (loaded from jsDelivr on first use) over MSE, in the top page. | Needs a CORS-enabled stream; a stream that only allows its embed's origin fails here (`fragLoadError`) |
+| `avplay` | Samsung AVPlay (`webapis.avplay`) on the hardware video plane behind the page. | Only when a page exposes `webapis.avplay`. Not in the automatic chain (never reachable from a TizenBrew site-mod, see findings) |
 
-The OSD shows the active engine and quality (Yellow / Green hints). The overlay switches engine by itself in auto
-mode: an engine that raises a media error, or shows no playback progress for 15 s, is replaced by the next one
-(native -> AVPlay if available -> hls.js). The text on screen says which engine failed and why. An engine that
-played for a couple of seconds becomes the default for that site. Changing quality or engine reloads at the same
-position.
+The automatic chain is `frame` -> `native` -> `hlsjs`. An engine that raises a media error, or shows no playback
+progress for 15 s, is replaced by the next one; the text on screen says which engine failed and why. `frame` is
+skipped silently when the stream was found in the top page itself (no player iframe). An engine that played for a
+couple of seconds becomes the default for that site. Changing quality or engine reloads at the same position.
 
 Quality list: the variants of the master playlist (highest first) plus the master itself as the last entry. For
 hosts with `.../hls/<height>/<token>/index.m3u8` paths (ashdi) the module also probes the 1080, 720 and 480 paths,
 because their masters are sometimes degraded.
 
-### AVPlay from a TizenBrew module
+### The frame engine
 
-Findings, separated into verified and assumed:
+Some embeds only let their own origin fetch the stream's segments: ashdi.vip answers segment requests with
+`Access-Control-Allow-Origin: https://ashdi.vip` only. hls.js running in the top page (uakino.best) is therefore
+refused (`fragLoadError`), and the native `<video>` fails in this webview. The same script runs in every frame, so:
 
-- Verified (TizenBrew sources): the module script is evaluated in the page with `Runtime.evaluate` in the page's own
-  JavaScript context, in every frame and again after each navigation. So whatever the webview exposes to that page
-  (`window.webapis`, `window.tizen`) is visible to the module. TizenBrew's own UI page loads
-  `$WEBAPIS/webapis/webapis.js` and calls `tizen.*` and `webapis.network`; neither TizenBrew nor TizenTube modules use
-  them from a site.
-- Verified (Samsung docs): AVPlay needs `$WEBAPIS/webapis/webapis.js`, an `<object type="application/avplayer">`,
-  `setDisplayRect` in 1920x1080 units, and it renders behind the web layer (the page must be transparent). The
-  `avplay` privilege is not used since 2015 models.
-- Assumed / unknown: whether the webview still exposes `webapis` and `tizen` after TizenBrew navigates to a remote
-  origin. TizenBrew's `config.xml` has `<access origin="*">` and no `productinfo` privilege. The module therefore
-  checks `window.webapis.avplay` and, if missing, tries to load `$WEBAPIS/webapis/webapis.js` and
-  `/$WEBAPIS/webapis/webapis.js` once; the outcome is printed in the debug panel (`webapis=`, `tizen=`,
-  `webapis.js:` lines). If AVPlay is not reachable the engine reports "not available" and is skipped.
-- The AVPlay code path is exercised on desktop only against a mock `webapis.avplay`; it has not run on a real TV yet.
+1. A frame that captures a stream reports it to the top frame (`postMessage`); the top frame keeps the sending
+   window (`event.source` and origin) with the stream.
+2. To play, the top frame sends `{type:'fp-open', url, list, leafPath, engine, quality, start, ...}` to that window.
+   The frame answers `fp-ack` at once; no answer within 3 s (script not injected there) means the engine fails and
+   the next one is tried.
+3. Inside the frame the script builds the same full-screen player as the top overlay (OSD, scrub, quality, episode
+   list, resume), plays with hls.js, pauses and mutes the site's own player and ad videos, and once playback
+   started it releases the page's media elements (no second decoder session, no second hls.js fetching).
+4. The top frame makes the `<iframe>` element cover the viewport (`position:fixed`, `100vw x 100vh`, maximum
+   z-index; ancestors with `transform`/`filter`/`contain` are neutralised) and forwards every remote key to the
+   frame (`fkey` messages; the iframe is also focused, and keys it receives itself are handled there). All inline
+   styles are restored when the player closes.
+5. The frame reports its state once a second (`fp-status`: engine, resolution, time, decoded frames, results, log
+   tail; shown in the debug panel) and, when closed, its position (`fp-closed`) so the top frame can save the
+   resume point. If every in-frame engine fails, it sends `fp-fail` and the top frame continues with its next
+   engine.
+
+In-frame engines: hls.js first (config for the TV: worker on, `maxBufferLength` 30, `maxMaxBufferLength` 60,
+`backBufferLength` 30, start level = chosen quality), then native `<video>` in the frame. **MSE stall detection:** if
+the playhead does not move for 4 s while `readyState >= 3` and the video is not paused, it is logged as
+`MSE stall` (with buffered range and decoded frames) in the debug panel, `recoverMediaError()` is tried once, and
+the second stall switches to native-in-frame. The same detector runs for hls.js in the top page.
+
+Limits: only an iframe that is a direct child of the top document can be used (a nested player iframe is not);
+the player in the frame cannot outlive a navigation of that frame; the site's own player in the frame stays
+released until the frame reloads.
+
+### Findings on the TV
+
+Measured on a Q70BA (Tizen 6.5) inside TizenBrew v2.0.5, user agent
+`Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.5) AppleWebKit/537.36 (KHTML, like Gecko) 108.0.5359.1/6.5 TV Safari/537.36 UWE/0.2.27108`:
+
+- **AVPlay is not reachable from a site-mod page.** `window.webapis` exists as an object but has no `avplay`;
+  `window.tizen` is `undefined`. Loading `$WEBAPIS/webapis/webapis.js` into the page does not work and throws
+  `Cannot redefine property: _type` inside the site's own scripts, so the module no longer injects it; it only
+  probes the existing `window.webapis`. (Samsung docs: AVPlay needs the packaged-app `webapis.js` and a plugin
+  object, TizenBrew's UI app has them, a remote site does not.)
+- **Native HLS fails in TizenBrew's UWE webview** (`MEDIA_ERR_DECODE: PIPELINE_ERROR_DECODE`) for the master and
+  for the 1080, 720 and 480 variants, although `canPlayType` says `maybe` and the Samsung built-in browser (same
+  Chromium 108, but not UWE) plays the same URL.
+- `canPlayType` for HLS types is `maybe`; `MediaSource.isTypeSupported` is `probably` for H.264 High L4.0 and
+  H.264 + AAC, so MSE is available. In the Samsung browser hls.js stalled with decoded frames and a stuck playhead;
+  whether the UWE webview does the same is what the frame engine and the **Test streams** diagnostics tell.
+- **CORS:** the ashdi segment hosts allow only `https://ashdi.vip`. hls.js in the uakino page gets
+  `networkError / fragLoadError`; inside the ashdi iframe the same requests pass (verified on desktop Chrome with
+  the real ashdi stream and with a local stream that allows only the iframe's origin).
+- TizenBrew injects the script into 4 frames of a uakino series page (top, YouTube embed, the module's own store
+  iframe, and the ashdi iframe), so the frame engine can reach the player frame.
+
+### Test streams
+
+Quick menu -> **Test streams (diagnostics)**. It opens the debug panel and plays the public Mux test stream
+(`https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8`, CORS-enabled) at top level, first with the native `<video>`,
+then with hls.js, for up to 20 s each (a small preview shows in the corner; Back aborts). The result per engine is
+`plays: WxH, t=..., frames decoded/dropped`, or `error <code> <name>`, `stall@<time> ...`, `no progress after 20 s`,
+or the hls.js error details. It tells whether native HLS works at all in this webview and whether MSE stalls in
+general, independent of any site. The last result is kept and shown in the panel until the next run.
 
 ## Bookmarks
 
@@ -168,9 +215,11 @@ Per frame (http/https only, initialised once per frame):
 - reports what it found to the top frame with `postMessage({tbp:1, ...})`; the same stream reported by several
   frames is one entry.
 
-The top frame shows the toast, resolves the master playlist (`#EXT-X-STREAM-INF`), opens the overlay, pauses and
-mutes every other `<video>`/`<audio>` in all frames, and hides the page's players while the overlay is open (so ad
-videos cannot hold the hardware decoder).
+The top frame shows the toast and opens the overlay. With the `frame` engine the overlay stays transparent and the
+player runs inside the iframe (see above); with the other engines the top frame resolves the master playlist
+(`#EXT-X-STREAM-INF`) and plays it in the overlay. In both cases every other `<video>`/`<audio>` in all frames is
+paused and muted, and the page's players are hidden while the player is open (so ad videos cannot hold the hardware
+decoder).
 
 Details worth knowing:
 
@@ -178,8 +227,11 @@ Details worth knowing:
   be silent).
 - If an iframe did not get the script (not injected), the top frame fetches the iframe document itself and parses
   it, as far as CORS allows.
-- Errors thrown by the page's own scripts (for example a site script touching a cross-origin frame) are counted in
-  the debug panel (`page script errors`) but not listed as module errors.
+- Errors thrown by the page's own scripts (for example a site script touching a cross-origin frame: `SecurityError:
+  Blocked a frame with origin ... from accessing a cross-origin frame`) are counted in the debug panel (`page script
+  errors (not ours)`, with file and line) but not listed as module errors. The module itself never reads a
+  cross-origin frame's properties (only `postMessage`); if such an error carries `[run from tbp.js:N]`, one of the
+  module's synthetic pointer events ran the site's handler.
 
 ## Adding sites
 
@@ -190,10 +242,14 @@ specific site directly, fork the repo and set `websiteURL` in `package.json`.
 ## Debug panel (Red or `0`)
 
 Large monospace text covering the screen: version, navigation mode, bookmark storage mode; the full
-`navigator.userAgent`; `webapis` / `avplay` / `tizen` availability, `webapis.js` load outcome and
-`productinfo` model / firmware; `canPlayType` results for HLS and H.264 types; `MediaSource.isTypeSupported` results;
-hls.js state; injected frames; captured streams; the player (engine, quality, `videoWidth x videoHeight`,
-`readyState`, time, decoded and dropped frames); the last 10 errors; the log.
+`navigator.userAgent`; `webapis` / `avplay` / `tizen` availability and `productinfo` model / firmware (when exposed);
+`canPlayType` results for HLS and H.264 types; `MediaSource.isTypeSupported` results; hls.js state; injected frames;
+captured streams; **per-engine results for the current stream** (for example
+`frame-hlsjs: stall@0.1 | frame-native: plays 1920x800 | native: decode err 3 | hlsjs-top: fragLoadError`);
+the player (engine, quality, `videoWidth x videoHeight`, `readyState`, time, decoded and dropped frames; for the
+frame engine the state reported by the iframe, the cover rectangle and the iframe's log tail); the last test
+streams result; the last errors; page script errors that are not ours (with file:line, and `[run from tbp.js:N]`
+when one of the module's synthetic pointer events triggered the site's handler); the log.
 
 ## Troubleshooting
 
@@ -203,12 +259,14 @@ hls.js state; injected frames; captured streams; the player (engine, quality, `v
   run the script, `streams` lists what was captured, `log` has the details. If `frames injected` is 1 while the page
   has a player iframe, the iframe is not reached by TizenBrew; the fallback fetch may be blocked by CORS.
 - **Media error 3 `PIPELINE_ERROR_DECODE` or 4 `SRC_NOT_SUPPORTED` in the native engine**: the overlay tries the
-  next engine by itself (auto mode). Compare with the debug panel's `canPlayType` / `MSE` lines. Green switches
-  quality (a lower variant may decode where 1080 does not), Yellow switches engine by hand.
-- **AVPlay says "not available"**: `webapis` is not reachable from the page (see the section above). Send the debug
-  panel text.
-- **hls.js says network error on the first segment**: the host does not allow the page's origin (CORS). Use the
-  native engine.
+  next engine by itself (auto mode). Compare with the debug panel's `canPlayType` / `MSE` lines and run **Test
+  streams**. Green switches quality (a lower variant may decode where 1080 does not), Yellow switches engine by hand.
+- **"frame: the iframe did not answer within 3 s"**: the module script is not running in the player iframe (the
+  debug panel's `frames injected` list shows which frames have it). The next engine is tried.
+- **`frame-hlsjs: stall@...`**: MSE stalls in this webview. The frame engine already fell back to native-in-frame;
+  send the debug panel text and the **Test streams** result.
+- **hls.js (top page) says network error on the first segment**: the host does not allow the page's origin (CORS).
+  Use the `frame` engine.
 - **Picture stalls at some point**: after 9 s without progress the OSD says so. Green switches quality, Yellow
   the engine.
 - **Pointer is in the way or arrows do nothing on a site with its own TV interface**: Green switches to Links mode;
@@ -222,7 +280,7 @@ same unversioned base. jsDelivr resolves an unversioned GitHub URL to the **late
 without tags falls back to the default branch. Therefore, to publish an update:
 
 1. Bump `version` in `package.json` and `TBP_VERSION` in `tbp.js`.
-2. Commit, push, then tag and push the tag: `git tag v0.2.1 && git push origin v0.2.1`.
+2. Commit, push, then tag and push the tag: `git tag v0.3.1 && git push origin v0.3.1`.
 3. Purge jsDelivr's cached "latest" resolution (the CDN keeps it for hours):
 
    ```
@@ -258,9 +316,9 @@ without any site.
 - The module cannot unlock streams that need the page's `Referer`, cookies or custom headers: the native
   `<video>` sends the top page's origin only.
 - DRM-protected or MSE-only (blob URL) streams are not capturable.
-- The hls.js engine runs in the top frame, so a stream whose segments only allow the embed's own origin (ashdi:
-  segments allow `https://ashdi.vip` only) works only when the top page is that origin. It plays the ashdi master
-  in a desktop browser on `ashdi.vip` itself.
+- The hls.js engine in the top page cannot fetch a stream whose segments only allow the embed's own origin (ashdi:
+  `https://ashdi.vip` only); that is what the `frame` engine is for. The frame engine needs a direct-child iframe
+  with the module script injected.
 - The mouse pointer cannot trigger CSS `:hover` rules (only script-driven hover handlers).
 - `evaluateScriptOnDocumentStart` is intentionally not set. In the TizenBrew 2.0.x sources the UI skips the
   navigation to `websiteURL` in that mode and waits for a service reply whose payload (module name) does not match

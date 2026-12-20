@@ -4,17 +4,19 @@
  * Injected by TizenBrew into every frame of every page opened through the
  * module. It does three things:
  *   1. captures HLS (.m3u8) streams and Playerjs playlists inside any frame,
- *   2. plays them in an overlay with a switchable engine: a plain native
- *      <video> (the TV's own HLS engine, highest quality variant), Samsung
- *      AVPlay when webapis is reachable, or hls.js / MSE as a last resort,
- *   3. gives ordinary websites D-pad (spatial) navigation.
+ *   2. plays them with a switchable engine: "frame" (a full-screen player
+ *      inside the iframe that owns the stream, hls.js over MSE, so segment
+ *      requests carry the embed's own origin and pass CORS), a plain native
+ *      <video> overlay, or hls.js in the top page (AVPlay only when a page
+ *      exposes webapis.avplay, manual only),
+ *   3. gives ordinary websites mouse-pointer or D-pad (spatial) navigation.
  *
  * Constraints: classic script, ES2017 only, no build step, no dependencies.
  */
 (function () {
   'use strict';
 
-  var TBP_VERSION = '0.2.0';
+  var TBP_VERSION = '0.3.0';
   var G = window;
   var D = document;
 
@@ -42,6 +44,11 @@
     startMs: 15000,      // no playback progress this long after an engine start = engine failed
     fallbackMs: 20000,   // an error this soon after an engine start triggers the auto fallback
     hlsUrl: 'https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js',
+    mseStallMs: 4000,    // hls.js: playhead not moving this long with buffered data = "MSE stall"
+    frameAckMs: 3000,    // the frame engine must be acknowledged by the iframe within this time
+    frameStatusMs: 1000, // the frame player reports its state to the top frame this often
+    frameDeadMs: 9000,   // no frame status for this long = the frame engine died
+    testUrl: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',   // public, CORS-enabled diagnostics stream
     hoverSim: true,      // dispatch mouseover/mouseout when focus moves (hover menus)
     maxCandidates: 4000  // upper bound for the pointer-cursor scan
   };
@@ -74,7 +81,7 @@
   }
 
   var errSent = 0;
-  var PAGE_ERRS = { n: 0, last: '' };   // errors thrown by the page's own scripts (not ours)
+  var PAGE_ERRS = { n: 0, last: '', list: [] };   // errors thrown by the page's own scripts (not ours)
   function pushErr(text) {
     ERRS.push(text);
     if (ERRS.length > 30) ERRS.shift();
@@ -183,7 +190,7 @@
   var nativeFetch = G.fetch ? G.fetch.bind(G) : null;
 
   function considerUrl(u, how) {
-    if (selfSet || ownActive || !u || typeof u !== 'string') return;
+    if (selfSet || ownActive || OV || !u || typeof u !== 'string') return;   // while our player runs, page traffic is not "captured"
     if (!M3U8_RE.test(u)) return;
     var url = abs(u);
     if (!url || AD_RE.test(url) || ownUrls[url]) return;
@@ -606,8 +613,18 @@
     return !!(it.list && findLeaf(it.list, function (n) { return n.url === u; }));
   }
 
-  function onTopMessage(m) {
+  // Remember which frame windows reported a stream: the frame engine plays inside one of them.
+  function noteSource(it, e) {
+    it.srcs = it.srcs || [];
+    for (var i = 0; i < it.srcs.length; i++) {
+      if (it.srcs[i].win === e.source) { it.srcs[i].origin = e.origin; it.srcs[i].ts = Date.now(); return; }
+    }
+    if (it.srcs.length < 8) it.srcs.push({ win: e.source, origin: e.origin, ts: Date.now() });
+  }
+
+  function onTopMessage(m, e) {
     try {
+      if (typeof m.type === 'string' && m.type.indexOf('fp-') === 0) { frameMessage(m, e); return; }
       if (m.type === 'hello') {
         S.frames[m.docId] = { href: m.frame, ver: m.ver, ts: Date.now() };
         dbgDirty();
@@ -636,6 +653,7 @@
         S.items.push(it);
         isNew = true;
       }
+      if (e && e.source && e.source !== G) noteSource(it, e);
       var listNew = false;
       if (m.list && (!it.list || countLeaves(m.list) > countLeaves(it.list))) {
         it.root = { title: '', children: m.list, parent: null, isRoot: true };
@@ -661,6 +679,7 @@
   }
 
   function itemTitle(it) {
+    if (FP) return FP.title;
     var t = trim(D.title).replace(/\s+/g, ' ');
     return t.length > 90 ? t.slice(0, 87) + '...' : t;
   }
@@ -840,6 +859,9 @@
     '.ov video{position:absolute;left:0;top:0;width:100%;height:100%;background:#000;object-fit:contain}',
     '.ov.av{background:transparent}',
     '.ov.av video{display:none}',
+    // frame engine: the player runs inside the iframe, this overlay only shows status messages over it
+    '.ov.fr{background:transparent;pointer-events:none}',
+    '.ov.fr video,.ov.fr .osd,.ov.fr .spin,.ov.fr .list{display:none!important}',
     '.osd{position:absolute;left:0;width:100%;padding:0 4%;transition:opacity .2s;pointer-events:none}',
     '.osd.hide{opacity:0}',
     '.top{top:0;padding-top:2.5%;padding-bottom:3%;background:linear-gradient(rgba(0,0,0,.85),rgba(0,0,0,0))}',
@@ -882,7 +904,10 @@
     '.mrow.dis{color:#666}',
     '.ml{overflow:hidden;text-overflow:ellipsis}',
     '.mv{color:#ffb300;margin-left:24px;flex:none;max-width:50%;overflow:hidden;text-overflow:ellipsis}',
-    '.mf{font-size:20px;color:#aaa;margin-top:12px;min-height:26px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}'
+    '.mf{font-size:20px;color:#aaa;margin-top:12px;min-height:26px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.tbox{position:fixed;right:20px;bottom:20px;width:400px;background:#000;border:3px solid #ffb300;border-radius:10px;z-index:60;pointer-events:none;overflow:hidden}',
+    '.tbox video{display:block;width:400px;height:225px;background:#111}',
+    '.tbox div{font-size:20px;padding:6px 10px;color:#fff;background:#222;white-space:pre-wrap}'
   ].join('');
 
   function ensureHost() {
@@ -986,7 +1011,7 @@
       lastT: -1, lastTAt: Date.now(), lastSave: 0, stuck: false,
       timer: null, resumeAt: 0, resumeKey: null,
       engine: null, engCursor: null, engTok: 0, engStart: 0, engNote: '', auto: true, manual: false,
-      played: false, moved: 0, confirmed: false, hls: null, av: null, hlsRecovered: false, lastFail: '', scrub: null
+      played: false, moved: 0, confirmed: false, hls: null, av: null, fp: null, hlsRecovered: false, lastFail: '', scrub: null
     };
     ovEl.querySelector('.barw').addEventListener('click', barClick, false);
     ownVideo = v;
@@ -1027,6 +1052,8 @@
 
   function closePlayer() {
     if (!OV) return;
+    var info = null;
+    if (FP) { try { info = { key: OV.cur && OV.cur.key, t: OV.v.currentTime, d: OV.v.duration }; } catch (e) {} }
     try { savePos(true); } catch (e) {}
     var o = OV;
     stopEngine();
@@ -1038,6 +1065,7 @@
     try { o.el.parentNode.removeChild(o.el); } catch (e) {}
     setQuiet(false);
     hidePageFrames(false);
+    if (FP) fpDone(info);
     curShow();
     badgeShow(false);
     log('player closed');
@@ -1083,14 +1111,39 @@
   }
 
   // ---- playback engines ---------------------------------------------------------
+  //   frame  : the player runs inside the iframe that owns the stream (hls.js over MSE, or native there),
+  //            so segment requests carry the embed's own origin and pass CORS. Top frame only
   //   native : plain <video src=...> (the TV's own HLS engine)
-  //   avplay : Samsung AVPlay (webapis.avplay), video plane behind the web layer
-  //   hlsjs  : hls.js 1.5.x over MSE (needs CORS-enabled streams)
-  var ENGINES = ['native', 'avplay', 'hlsjs'];
-  var ENG_LABEL = { native: 'native', avplay: 'AVPlay', hlsjs: 'hls.js' };
+  //   avplay : Samsung AVPlay (webapis.avplay): only when a page exposes it; manual cycle only
+  //   hlsjs  : hls.js 1.5.x over MSE (needs a CORS-enabled stream)
+  var ENG_LABEL = { frame: 'frame', native: 'native', avplay: 'AVPlay', hlsjs: 'hls.js' };
   var MEDIA_ERR = { 1: 'MEDIA_ERR_ABORTED', 2: 'MEDIA_ERR_NETWORK', 3: 'MEDIA_ERR_DECODE', 4: 'MEDIA_ERR_SRC_NOT_SUPPORTED' };
-  var WEBAPIS = { state: 'not tried yet', promise: null };
   var HLS = { ctor: null, ver: '', state: 'not loaded', promise: null };
+  var FP = null;   // set inside an iframe while it runs the frame player (engine "frame" of the top frame)
+
+  // Engines in cycle order for this frame. In the player iframe only hls.js and native exist.
+  function engineList() {
+    if (FP) return FP.engines;
+    var l = ['frame', 'native'];
+    if (avpApi()) l.push('avplay');
+    l.push('hlsjs');
+    return l;
+  }
+  // The automatic fallback chain never includes AVPlay.
+  function autoChain() { return engineList().filter(function (e) { return e !== 'avplay'; }); }
+  function engLabel(name) { return (FP ? 'frame ' : '') + (ENG_LABEL[name] || name) + (!FP && name === 'hlsjs' ? ' (top page)' : ''); }
+
+  // Per-engine results for the current stream, shown in the debug panel:
+  // "frame-hlsjs: stall@0.1 | native: decode err 3 | hlsjs-top: fragLoadError"
+  var RES = { key: '', map: {}, fmap: {} };
+  function resKey(name) { return FP ? 'frame-' + name : (name === 'hlsjs' ? 'hlsjs-top' : name); }
+  function setResult(name, text) { RES.map[resKey(name)] = String(text).replace(/\s+/g, ' ').slice(0, 70); }
+  function resultsLine() {
+    var out = [], k;
+    for (k in RES.fmap) out.push(k + ': ' + RES.fmap[k]);
+    for (k in RES.map) out.push(k + ': ' + RES.map[k]);
+    return out.join(' | ');
+  }
 
   function errText(e) {
     if (e == null) return 'unknown';
@@ -1127,37 +1180,6 @@
       var w = G.webapis;
       return w && w.avplay && typeof w.avplay.open === 'function' ? w.avplay : null;
     } catch (e) { return null; }
-  }
-
-  // A packaged Tizen app includes $WEBAPIS/webapis/webapis.js. Whether a page that
-  // TizenBrew navigated to can resolve that pseudo path is unverified, so try it once
-  // (only when AVPlay is requested) and record the outcome for the debug panel.
-  function ensureWebapis() {
-    if (avpApi()) { WEBAPIS.state = 'present'; return Promise.resolve(true); }
-    if (WEBAPIS.promise) return WEBAPIS.promise;
-    var cands = ['$WEBAPIS/webapis/webapis.js', '/$WEBAPIS/webapis/webapis.js'], res = [];
-    WEBAPIS.state = 'trying';
-    WEBAPIS.promise = new Promise(function (resolve) {
-      var i = 0;
-      (function next() {
-        if (avpApi()) { WEBAPIS.state = 'loaded via ' + res[res.length - 1]; resolve(true); return; }
-        if (i >= cands.length) { WEBAPIS.state = 'not available (' + res.join('; ') + ')'; resolve(false); return; }
-        var src = cands[i++], s = D.createElement('script'), done = false, t;
-        var fin = function (how) {
-          if (done) return;
-          done = true;
-          clearTimeout(t);
-          res.push(src + ' ' + how);
-          try { if (s.parentNode) s.parentNode.removeChild(s); } catch (e) {}
-          next();
-        };
-        t = setTimeout(function () { fin('timeout'); }, 4000);
-        s.onload = function () { fin('loaded'); };
-        s.onerror = function () { fin('failed'); };
-        try { s.src = src; (D.head || D.documentElement).appendChild(s); } catch (e) { fin('threw'); }
-      })();
-    });
-    return WEBAPIS.promise;
   }
 
   // AVPlay draws on a video plane behind the web layer: everything above must be transparent.
@@ -1348,14 +1370,30 @@
     return HLS.promise;
   }
 
+  // hls.js settings tuned for the TV (small buffers, worker on).
+  function hlsConfig() {
+    return { enableWorker: true, maxBufferLength: 30, maxMaxBufferLength: 60, backBufferLength: 30, startLevel: -1 };
+  }
+
+  // Index of the level for the quality setting, for a master playlist played as is (levels ascend by bitrate).
+  function hlsPickLevel(levels) {
+    var q = FP ? FP.quality : SETTINGS.quality;
+    if (!levels || !levels.length || q === 'master') return -1;
+    var want = parseInt(q, 10), best = levels.length - 1;
+    if (!want) return best;
+    var idx = -1;
+    for (var i = 0; i < levels.length; i++) if (levels[i].height && levels[i].height <= want) idx = i;
+    return idx >= 0 ? idx : 0;
+  }
+
   function hlsStart(url, tok) {
     loadHls().then(function (Hls) {
       if (!OV || OV.engTok !== tok) return;
-      if (!Hls.isSupported()) { engineFail('hlsjs', 'MediaSource / MSE not supported', tok, true); return; }
+      if (!Hls.isSupported()) { engineFail('hlsjs', 'MediaSource / MSE not supported', tok, true, 'no MSE'); return; }
       var v = freshVideo();
       ownActive = true;
       ownUrls[url] = 1;
-      var h = new Hls({ enableWorker: true, maxBufferLength: 30, maxMaxBufferLength: 60, startLevel: -1 });
+      var h = new Hls(hlsConfig());
       OV.hls = h;
       OV.hlsRecovered = false;
       h.on(Hls.Events.ERROR, function (ev, d) {
@@ -1364,31 +1402,74 @@
         if (d.type === Hls.ErrorTypes.MEDIA_ERROR && !OV.hlsRecovered) {
           OV.hlsRecovered = true;
           log('hls.js media error, recovering', d.details);
-          try { h.recoverMediaError(); return; } catch (e) {}
+          hlsRecover(h, function () { return OV && OV.v; }, function () { return OV && OV.hls === h; });
+          return;
         }
-        engineFail('hlsjs', 'hls.js ' + d.type + ' / ' + d.details + (d.response && d.response.code ? ' HTTP ' + d.response.code : ''), tok);
+        engineFail('hlsjs', 'hls.js ' + d.type + ' / ' + d.details + (d.response && d.response.code ? ' HTTP ' + d.response.code : ''), tok, false, d.details || d.type);
       });
-      h.on(Hls.Events.MANIFEST_PARSED, function () { playSafe(v); });
+      h.on(Hls.Events.MANIFEST_PARSED, function (ev, d) {
+        if (OV && OV.engTok === tok && OV.hls === h && d && d.levels && d.levels.length > 1) {
+          var li = hlsPickLevel(d.levels);
+          if (li >= 0) { try { h.currentLevel = li; } catch (e) {} }
+        }
+        playSafe(v);
+      });
       h.attachMedia(v);
       h.loadSource(url);
       playSafe(v);
-    }, function (e) { engineFail('hlsjs', 'hls.js failed to load: ' + errText(e), tok, true); });
+    }, function (e) { engineFail('hlsjs', 'hls.js failed to load: ' + errText(e), tok, true, 'load failed'); });
+  }
+
+  // hls.js recoverMediaError() re-attaches the media element, and loading a new source pauses it: resume after.
+  function hlsRecover(h, getVideo, isCurrent) {
+    try { h.recoverMediaError(); } catch (e) { err('recoverMediaError', e); return; }
+    [400, 1500].forEach(function (ms) {
+      setTimeout(function () { var v = getVideo(); if (v && isCurrent() && v.paused) playSafe(v); }, ms);
+    });
+  }
+
+  // ---- "MSE stall": the playhead is stuck although data is buffered (seen in the Samsung browser) ----
+  function bufferedEnd(v) {
+    var be = 0;
+    try { for (var b = 0; b < v.buffered.length; b++) if (v.buffered.start(b) <= v.currentTime + 1) be = Math.max(be, v.buffered.end(b)); } catch (e) {}
+    return be;
+  }
+
+  function mseStall(now) {
+    var v = OV.v, t = v.currentTime, dec = '?';
+    try { var qd = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality(); if (qd) dec = qd.totalVideoFrames + '/' + qd.droppedVideoFrames; } catch (e) {}
+    var text = 'MSE stall: playhead stuck at ' + t.toFixed(2) + ' s for ' + Math.round((now - OV.lastTAt) / 1000) + ' s, readyState ' + v.readyState +
+      ', buffered to ' + bufferedEnd(v).toFixed(1) + ' s, frames decoded/dropped ' + dec + ' (hls.js ' + HLS.ver + ', ' + engLabel('hlsjs') + ')';
+    log(text);
+    setResult('hlsjs', 'stall@' + t.toFixed(1));
+    if (!OV.hlsRecovered && OV.hls) {
+      OV.hlsRecovered = true;
+      pushErr(text + ' -> recoverMediaError()');
+      var h0 = OV.hls;
+      hlsRecover(h0, function () { return OV && OV.v; }, function () { return OV && OV.hls === h0; });
+      OV.lastTAt = now;
+      return;
+    }
+    engineFail('hlsjs', text, OV.engTok, false, 'stall@' + t.toFixed(1));
   }
 
   // ---- engine control ----
   var ENG_AVAIL = {
+    frame: function () { return Promise.resolve(!!(OV && frameTarget(OV.item))); },
     native: function () { return Promise.resolve(true); },
-    avplay: function () { return ensureWebapis(); },
+    avplay: function () { return Promise.resolve(!!avpApi()); },
     hlsjs: function () { return loadHls().then(function () { return true; }, function () { return false; }); }
   };
   var ENG_WHY = {
+    frame: function () { return 'not available: ' + (FRAME_WHY || 'no injected player iframe for this stream'); },
     native: function () { return 'native engine unavailable'; },
-    avplay: function () { return 'not available: webapis.avplay missing (' + WEBAPIS.state + ')'; },
+    avplay: function () { return 'not available: webapis.avplay is not exposed to this page'; },
     hlsjs: function () { return 'not available: hls.js ' + HLS.state; }
   };
 
   function stopEngine() {
     if (!OV) return;
+    if (OV.fp) frameStop();
     if (OV.hls) { try { OV.hls.destroy(); } catch (e) {} OV.hls = null; }
     ownActive = false;
     if (OV.av) {
@@ -1398,14 +1479,32 @@
       var av = avpApi();
       if (av) { try { av.stop(); } catch (e) {} try { av.close(); } catch (e) {} }
       avPlane(false);
-      OV.el.className = 'ov';
       OV.v = OV.vid;
     }
+    OV.el.className = 'ov';
     try { OV.vid.pause(); OV.vid.removeAttribute('src'); OV.vid.load(); } catch (e) {}
   }
 
+  // The frame engine plays in the iframe and resolves the stream there; every other engine needs the
+  // playlist resolved (variants, quality) here first.
+  function resolveCur(cb) {
+    var token = OV.token;
+    setMsg('Resolving stream...', true);
+    resolveBest(OV.cur.url).then(function (res) {
+      if (!OV || OV.token !== token) return;
+      OV.cur.variants = res.variants;
+      OV.cur.master = res.master;
+      OV.cur.vIdx = pickQualityIdx(res.variants);
+      OV.cur.chosen = res.variants.length ? res.variants[OV.cur.vIdx].url : res.url;
+      OV.cur.note = res.note;
+      log('resolved', res.note, OV.cur.chosen);
+      cb();
+    });
+  }
+
   function launch(name) {
-    if (!OV || !OV.cur || !OV.cur.chosen) return;
+    if (!OV || !OV.cur) return;
+    if (name !== 'frame' && !OV.cur.chosen) { resolveCur(function () { launch(name); }); return; }
     var tok = ++OV.engTok;
     stopEngine();
     OV.engine = name;
@@ -1418,13 +1517,15 @@
     OV.lastT = -1;
     OV.lastTAt = Date.now();
     OV.osdUntil = Date.now() + 60000;
-    setMsg('Loading (' + ENG_LABEL[name] + ')...', true);
-    log('engine', name, OV.cur.chosen);
+    if (name === 'frame') OV.el.className = 'ov fr';
+    setMsg('Loading (' + engLabel(name) + ')...', true);
+    log('engine', name, OV.cur.chosen || OV.cur.url);
     ENG_AVAIL[name]().then(function (ok) {
       if (!OV || OV.engTok !== tok) return;
-      if (!ok) { engineFail(name, ENG_WHY[name](), tok, true); return; }
+      if (!ok) { engineFail(name, ENG_WHY[name](), tok, true, 'unavailable'); return; }
       try {
-        if (name === 'native') nativeStart(OV.cur.chosen);
+        if (name === 'frame') frameStart(tok);
+        else if (name === 'native') nativeStart(OV.cur.chosen);
         else if (name === 'avplay') avStart(OV.cur.chosen, tok);
         else hlsStart(OV.cur.chosen, tok);
       } catch (e) { engineFail(name, 'start threw: ' + errText(e), tok); }
@@ -1440,27 +1541,31 @@
     playSafe(v);
   }
 
-  function engineFail(name, reason, tok, unavailable) {
+  // short: compact reason for the per-engine results line of the debug panel.
+  function engineFail(name, reason, tok, unavailable, short) {
     if (!OV || OV.engTok !== tok) return;
-    var label = ENG_LABEL[name] + ': ' + reason;
-    pushErr('engine ' + label);
+    var label = engLabel(name) + ': ' + reason;
+    if (short !== 'switched') pushErr('engine ' + label);
+    if (short !== null && short !== 'switched') setResult(name, short || (unavailable ? 'unavailable' : reason.split('\n')[0]));
     log('engine failed', name, reason);
+    var quick = !OV.played || (OV.engStart > 0 && Date.now() - OV.engStart < CFG.fallbackMs);
     OV.engTok++;               // ignore late events of the failed engine
     OV.engStart = 0;
     stopEngine();
     spinner(false);
     OV.osdUntil = Date.now() + 600000;
-    var quick = !OV.played || Date.now() - OV.engStart < CFG.fallbackMs;
-    var rest = ENGINES.filter(function (e) { return !OV.cur.tried[e]; });
+    var rest = autoChain().filter(function (e) { return !OV.cur.tried[e]; });
     if ((OV.auto && quick || unavailable) && rest.length) {
       OV.lastFail = label;
       fallbackNext(rest, label);
       return;
     }
+    if (FP && OV.auto && !rest.length) { fpGiveUp(label); return; }
     var hint = '\nGreen: other quality   Yellow: other engine   Back: close';
+    var rl = resultsLine();
     if (!unavailable && OV.auto && !rest.length) {
-      var tried = ENGINES.filter(function (e) { return OV.cur.tried[e]; }).map(function (e) { return ENG_LABEL[e]; });
-      setMsg('All engines failed (' + tried.join(', ') + ').\nLast: ' + label + hint, false);
+      var tried = autoChain().filter(function (e) { return OV.cur.tried[e]; }).map(engLabel);
+      setMsg('All engines failed (' + tried.join(', ') + ').\nLast: ' + label + (rl ? '\n' + rl : '') + hint, false);
     } else {
       setMsg(label + hint, false);
     }
@@ -1471,15 +1576,16 @@
     (function tryNext(i) {
       if (!OV || OV.engTok !== tok) return;
       if (i >= cands.length) {
+        if (FP && OV.auto) { fpGiveUp(why); return; }
         setMsg('No other engine available.\nLast: ' + why + '\nGreen: other quality   Back: close', false);
         return;
       }
       var name = cands[i];
-      setMsg('Trying ' + ENG_LABEL[name] + '...\n' + why, true);
+      setMsg('Trying ' + engLabel(name) + '...\n' + why, true);
       ENG_AVAIL[name]().then(function (ok) {
         if (!OV || OV.engTok !== tok) return;
-        if (!ok) { OV.cur.tried[name] = 1; log('engine skipped', name, ENG_WHY[name]()); tryNext(i + 1); return; }
-        OV.engNote = 'auto: ' + ENG_LABEL[from] + ' failed';
+        if (!ok) { OV.cur.tried[name] = 1; setResult(name, 'unavailable'); log('engine skipped', name, ENG_WHY[name]()); tryNext(i + 1); return; }
+        OV.engNote = OV.auto ? 'auto: ' + engLabel(from) + ' failed' : '';
         launch(name);
       });
     })(0);
@@ -1489,13 +1595,14 @@
   function rememberEngine() {
     if (!OV || OV.confirmed) return;
     OV.confirmed = true;
+    if (FP) return;   // the iframe reports it, the top frame stores it (frameMessage)
     var m = lsGet('eng', {});
     if (m[loc.hostname] !== OV.engine) { m[loc.hostname] = OV.engine; lsSet('eng', m); log('engine remembered', OV.engine); }
   }
 
   function pickQualityIdx(vs) {
     if (!vs || !vs.length) return 0;
-    var q = SETTINGS.quality;
+    var q = FP ? FP.quality : SETTINGS.quality;
     if (q === 'master') return vs[vs.length - 1].master ? vs.length - 1 : 0;
     var want = parseInt(q, 10);
     if (!want) return 0;
@@ -1512,13 +1619,20 @@
     if (!OV) return;
     OV.cur.tried = {};
     OV.engNote = '';
-    var name;
-    if (OV.manual && OV.engine) { name = OV.engine; OV.auto = false; }
-    else if (SETTINGS.engine !== 'auto' && ENGINES.indexOf(SETTINGS.engine) >= 0) { name = SETTINGS.engine; OV.auto = false; }
+    var list = engineList(), name;
+    if (OV.manual && OV.engine && list.indexOf(OV.engine) >= 0) { name = OV.engine; OV.auto = false; }
+    else if (FP) { name = FP.engines[0]; OV.auto = FP.auto; }
+    else if (SETTINGS.engine !== 'auto' && list.indexOf(SETTINGS.engine) >= 0) { name = SETTINGS.engine; OV.auto = false; }
     else {
       var remembered = lsGet('eng', {})[loc.hostname];
-      name = ENGINES.indexOf(remembered) >= 0 ? remembered : 'native';
+      name = list.indexOf(remembered) >= 0 ? remembered : list[0];
       OV.auto = true;
+    }
+    // Auto mode skips the frame engine silently when this stream has no player iframe (stream in the top page).
+    if (name === 'frame' && OV.auto && !frameTarget(OV.item)) {
+      OV.cur.tried.frame = 1;
+      log('frame engine skipped:', FRAME_WHY);
+      name = autoChain().filter(function (e) { return e !== 'frame'; })[0] || 'native';
     }
     launch(name);
   }
@@ -1535,21 +1649,13 @@
     OV.resumeKey = key;
     var saved = lsGet('pos', {})[key];
     OV.resumeAt = saved && saved.t > 15 && (!saved.d || saved.t < saved.d - 45) ? saved.t : 0;
+    if (FP && FP.start && FP.startKey === key) { if (FP.start > OV.resumeAt) OV.resumeAt = FP.start; FP.start = 0; }
     OV.engTok++;
     OV.engStart = 0;
     stopEngine();
-    setMsg('Resolving stream...', true);
+    RES = { key: key, map: {}, fmap: {} };
     OV.osdUntil = Date.now() + 60000;
-    resolveBest(url).then(function (res) {
-      if (!OV || OV.token !== token) return;
-      OV.cur.variants = res.variants;
-      OV.cur.master = res.master;
-      OV.cur.vIdx = pickQualityIdx(res.variants);
-      OV.cur.chosen = res.variants.length ? res.variants[OV.cur.vIdx].url : res.url;
-      OV.cur.note = res.note;
-      log('resolved', res.note, OV.cur.chosen);
-      beginEngine();
-    });
+    beginEngine();
   }
 
   function wireVideo(v) {
@@ -1604,7 +1710,8 @@
     if (!e || !v.getAttribute('src')) return;
     var text = 'Media error ' + e.code + ' (' + (MEDIA_ERR[e.code] || '?') + ')' + (e.message ? ': ' + e.message : '') + '\n' + (v.currentSrc || v.src);
     log('media error', text);
-    engineFail(OV.engine, text, OV.engTok);
+    var short = e.code === 3 ? 'decode err 3' : e.code === 4 ? 'src not supported 4' : e.code === 2 ? 'network err 2' : 'media err ' + e.code;
+    engineFail(OV.engine, text, OV.engTok, false, short);
   }
 
   function onEnded() {
@@ -1624,22 +1731,27 @@
     if (s) s.style.display = on ? 'block' : 'none';
   }
 
-  function savePos(force, clear) {
-    if (!OV || !OV.cur || !OV.cur.key) return;
-    var v = OV.v;
-    if (!OV.cur.chosen) return;
-    OV.lastSave = Date.now();
-    var t = v.currentTime, d = v.duration;
-    if (!isFinite(t) || !(t > 0) && !clear) return;
+  function posStore(key, t, d, clear) {
     var all = lsGet('pos', {});
-    if (clear || (isFinite(d) && t > d - 45)) delete all[OV.cur.key];
-    else all[OV.cur.key] = { t: Math.floor(t), d: isFinite(d) ? Math.floor(d) : 0, ts: Date.now() };
+    if (clear || (isFinite(d) && d > 0 && t > d - 45)) delete all[key];
+    else all[key] = { t: Math.floor(t), d: isFinite(d) ? Math.floor(d) : 0, ts: Date.now() };
     var keys = Object.keys(all);
     if (keys.length > 200) {
       keys.sort(function (a, b) { return (all[a].ts || 0) - (all[b].ts || 0); });
       for (var i = 0; i < keys.length - 150; i++) delete all[keys[i]];
     }
     lsSet('pos', all);
+  }
+
+  function savePos(force, clear) {
+    if (!OV || !OV.cur || !OV.cur.key) return;
+    if (OV.engine === 'frame') return;   // the frame engine reports its position (frameMessage)
+    var v = OV.v;
+    if (!OV.cur.chosen) return;
+    OV.lastSave = Date.now();
+    var t = v.currentTime, d = v.duration;
+    if (!isFinite(t) || !(t > 0) && !clear) return;
+    posStore(OV.cur.key, t, d, clear);
   }
 
   // ---- seeking ----------------------------------------------------------------
@@ -1723,8 +1835,11 @@
   function togglePlay() {
     if (!OV) return;
     var v = OV.v;
-    if (v.paused || v.ended) { var p = v.play(); if (p && p.catch) p.catch(function () {}); }
-    else v.pause();
+    if (v.paused || v.ended) {
+      if (!OV.played && OV.engStart) OV.engStart = Date.now();   // a start the user triggered (autoplay was refused) gets its full time
+      var p = v.play();
+      if (p && p.catch) p.catch(function () {});
+    } else v.pause();
     if (v.kind === 'avplay') ovRender();
     OV.osdUntil = Date.now() + CFG.osdMs;
   }
@@ -1733,13 +1848,18 @@
   function ovTick() {
     if (!OV) return;
     var v = OV.v, now = Date.now();
+    if (OV.engine === 'frame') { frameTick(now); ovRender(); return; }
     if (v.poll) v.poll();
     if (OV.scrub && now > OV.scrub.until) scrubCancel();
     if (!v.paused && !v.seeking && v.readyState >= 2) {
       if (Math.abs(v.currentTime - OV.lastT) > 0.01) {
         if (OV.lastT >= 0 && v.currentTime > OV.lastT) OV.moved++;
         OV.lastT = v.currentTime; OV.lastTAt = now; OV.stuck = false;
-        if (!OV.played && OV.moved >= 4) OV.played = true;
+        if (!OV.played && OV.moved >= 4) {
+          OV.played = true;
+          setResult(OV.engine, 'plays' + (v.videoWidth ? ' ' + v.videoWidth + 'x' + v.videoHeight : ''));
+          if (FP) fpReleasePage();
+        }
         if (OV.moved >= 8) rememberEngine();
       }
       else if (now - OV.lastTAt > CFG.stuckMs && !OV.stuck && OV.played) {
@@ -1749,10 +1869,16 @@
         OV.osdUntil = now + 600000;
       }
     } else { OV.lastTAt = now; }
+    // hls.js: playhead stuck with data buffered ("MSE stall"): recover once, then give up on the engine.
+    if (OV.engine === 'hlsjs' && OV.hls && !v.paused && !v.seeking && v.readyState >= 3 && now - OV.lastTAt >= CFG.mseStallMs && !OV.stalling) {
+      OV.stalling = true;
+      try { mseStall(now); } finally { if (OV) OV.stalling = false; }
+      if (!OV) return;
+    }
     // The engine never got going: count it as failed (auto mode then tries the next engine).
     // (A paused video is waiting for the user, for example after a rejected autoplay: not a failure.)
     if (!OV.played && OV.engine && OV.engStart && now - OV.engStart > CFG.startMs && !v.paused) {
-      engineFail(OV.engine, 'no playback progress for ' + Math.round(CFG.startMs / 1000) + ' s (readyState ' + v.readyState + ', t=' + Math.round(v.currentTime) + ')', OV.engTok);
+      engineFail(OV.engine, 'no playback progress for ' + Math.round(CFG.startMs / 1000) + ' s (readyState ' + v.readyState + ', t=' + Math.round(v.currentTime) + ')', OV.engTok, false, 'no progress');
     }
     ovRender();
   }
@@ -1770,7 +1896,7 @@
     var note = OV.cur ? OV.cur.note : '';
     el.querySelector('.sub').textContent = (q ? q : 'resolution n/a') + (OV.engNote ? '   (' + OV.engNote + ')' : '') + (note ? '   ' + note : '');
     var nvar = OV.cur ? OV.cur.variants.length : 0, vcur = nvar ? OV.cur.variants[OV.cur.vIdx] : null;
-    el.querySelector('.ce').textContent = 'Engine: ' + (OV.engine ? ENG_LABEL[OV.engine] : '-') + (OV.auto ? ' (auto)' : '') + '   [Yellow]';
+    el.querySelector('.ce').textContent = 'Engine: ' + (OV.engine ? engLabel(OV.engine) : '-') + (OV.auto ? ' (auto)' : '') + '   [Yellow]';
     el.querySelector('.cq').textContent = 'Quality: ' + (vcur ? vcur.label + ' ' + (OV.cur.vIdx + 1) + '/' + nvar : 'single') + '   [Green]';
     el.querySelector('.pos').textContent = fmtTime(cur);
     el.querySelector('.dur').textContent = isFinite(dur) ? fmtTime(dur) : 'live';
@@ -1791,7 +1917,7 @@
     if (isFinite(dur) && dur > 0) {
       fill.style.width = Math.min(100, cur / dur * 100) + '%';
       var be = 0;
-      try { for (var b = 0; b < v.buffered.length; b++) if (v.buffered.start(b) <= v.currentTime + 1) be = Math.max(be, v.buffered.end(b)); } catch (e) {}
+      be = bufferedEnd(v);
       buf.style.width = Math.min(100, be / dur * 100) + '%';
     }
     if (v.readyState < 3 && !v.paused && !v.error && OV.cur && OV.cur.chosen) spinner(true);
@@ -1822,9 +1948,10 @@
   }
 
   function cycleEngine() {
-    if (!OV || !OV.cur || !OV.cur.chosen) return;
-    var i = ENGINES.indexOf(OV.engCursor || OV.engine);
-    var next = ENGINES[(i + 1) % ENGINES.length];
+    if (!OV || !OV.cur || !OV.engine) return;
+    var list = engineList(), i = list.indexOf(OV.engCursor || OV.engine);
+    if (FP && i === list.length - 1) { fpHandover(); return; }   // past the last in-frame engine: back to the top frame's chain
+    var next = list[(i + 1) % list.length];
     OV.engCursor = next;
     if (next === 'hlsjs' && !HLS.ctor) setMsg('Loading hls.js...', true);
     var tok = OV.engTok;
@@ -1832,7 +1959,7 @@
       if (!OV || OV.engTok !== tok) return;
       if (!ok) {
         OV.osdUntil = Date.now() + CFG.osdMs;
-        setMsg(ENG_LABEL[next] + ': ' + ENG_WHY[next]() + '\n(Yellow: next engine)', false);
+        setMsg(engLabel(next) + ': ' + ENG_WHY[next]() + '\n(Yellow: next engine)', false);
         setTimeout(function () { if (OV && OV.engTok === tok && !OV.stuck && !OV.v.error) setMsg(''); }, 4000);
         return;
       }
@@ -1931,6 +2058,497 @@
   }
 
   // ---------------------------------------------------------------------
+  // Frame engine
+  //
+  // Some embeds only allow their own origin to fetch the stream's segments (CORS), so hls.js in
+  // the top page cannot play them. The frame engine runs the same player code inside the iframe
+  // that owns the stream (where the requests are same-origin), and the top frame makes that iframe
+  // cover the whole viewport and forwards the remote's keys to it.
+  //
+  //   top -> iframe : fp-open, fkey (a key), fp-close
+  //   iframe -> top : fp-ack, fp-status (every second), fp-closed (position), fp-fail (hand back)
+  // ---------------------------------------------------------------------
+  var FRAME_WHY = '';
+  var COVER = null;      // { el, undo: [functions], info }
+  var FPLAST = null;     // last status of the frame player, for the debug panel
+
+  function postTo(win, msg, origin) {
+    msg.tbp = 1;
+    try { win.postMessage(msg, origin && origin !== 'null' ? origin : '*'); return true; } catch (e) { return false; }
+  }
+
+  function plainTree(nodes) {
+    return nodes.map(function (n) {
+      var o = { title: n.title };
+      if (n.children) o.children = plainTree(n.children);
+      else { o.url = n.url; o.id = n.id == null ? null : n.id; }
+      return o;
+    });
+  }
+
+  function leafPath(leaf) {
+    var path = [], n = leaf;
+    while (n && n.parent) { path.unshift(n.parent.children.indexOf(n)); n = n.parent; }
+    return path;
+  }
+
+  function leafAt(tree, path) {
+    var nodes = tree, n = null;
+    if (!Array.isArray(path)) return null;
+    for (var i = 0; i < path.length; i++) {
+      n = nodes && nodes[path[i]];
+      if (!n) return null;
+      nodes = n.children;
+    }
+    return n && n.url ? n : null;
+  }
+
+  function iframeOf(win) {
+    var els = D.querySelectorAll('iframe,frame');
+    for (var i = 0; i < els.length; i++) { try { if (els[i].contentWindow === win) return els[i]; } catch (e) {} }
+    return null;
+  }
+
+  // The iframe element (a direct child of this document) that reported the stream.
+  function frameTarget(it) {
+    FRAME_WHY = '';
+    if (!IS_TOP) { FRAME_WHY = 'only the top frame starts it'; return null; }
+    if (!it || !it.srcs || !it.srcs.length) { FRAME_WHY = 'the stream was found in the top page, not in an injected iframe'; return null; }
+    var host = '';
+    try { host = new URL(it.url).hostname; } catch (e) {}
+    var best = null, bs = -1, nested = 0, gone = 0;
+    for (var i = 0; i < it.srcs.length; i++) {
+      var s = it.srcs[i], direct = false;
+      try { direct = s.win.parent === G && s.win !== G; } catch (e) {}
+      if (!direct) { nested++; continue; }
+      var el = iframeOf(s.win);
+      if (!el) { gone++; continue; }
+      var sh = '';
+      try { sh = new URL(s.origin).hostname; } catch (e) {}
+      // the iframe whose origin matches the stream host (embed on x.vip, segments on y.x.vip) wins
+      var score = 1 + (sh && host && (host === sh || host.slice(-(sh.length + 1)) === '.' + sh) ? 2 : 0);
+      if (score > bs) { bs = score; best = { el: el, win: s.win, origin: s.origin }; }
+    }
+    if (!best) FRAME_WHY = nested ? 'the player iframe is nested inside another iframe' : gone ? 'the player iframe is no longer in the page' : 'no player iframe found';
+    return best;
+  }
+
+  function setImp(node, prop, val, undo) {
+    var st = node.style, v = st.getPropertyValue(prop), p = st.getPropertyPriority(prop);
+    undo.push(function () { if (v) st.setProperty(prop, v, p); else st.removeProperty(prop); });
+    st.setProperty(prop, val, 'important');
+  }
+
+  var COVER_PROPS = [['position', 'fixed'], ['left', '0'], ['top', '0'], ['right', 'auto'], ['bottom', 'auto'], ['width', '100vw'], ['height', '100vh'],
+    ['min-width', '0'], ['min-height', '0'], ['max-width', 'none'], ['max-height', 'none'], ['margin', '0'], ['border', '0'], ['float', 'none'],
+    ['z-index', '2147483646'], ['display', 'block'], ['visibility', 'visible'], ['opacity', '1'], ['transform', 'none'], ['pointer-events', 'auto']];
+
+  // Makes the iframe element fill the viewport. Original inline styles are restored by uncoverFrame().
+  function coverFrame(el) {
+    uncoverFrame();
+    var undo = [], a, cs, i;
+    for (i = 0; i < COVER_PROPS.length; i++) setImp(el, COVER_PROPS[i][0], COVER_PROPS[i][1], undo);
+    // An ancestor with transform / filter / contain becomes the containing block of position:fixed and a stacking
+    // context: neutralise those, otherwise the iframe would not reach the viewport or stay below page chrome.
+    for (a = el.parentElement; a && a.nodeType === 1; a = a.parentElement) {
+      try {
+        cs = G.getComputedStyle(a);
+        if (cs.transform && cs.transform !== 'none') setImp(a, 'transform', 'none', undo);
+        if (cs.filter && cs.filter !== 'none') setImp(a, 'filter', 'none', undo);
+        if (cs.perspective && cs.perspective !== 'none') setImp(a, 'perspective', 'none', undo);
+        if (cs.backdropFilter && cs.backdropFilter !== 'none') setImp(a, 'backdrop-filter', 'none', undo);
+        if (cs.clipPath && cs.clipPath !== 'none') setImp(a, 'clip-path', 'none', undo);
+        if (cs.contain && /paint|layout|strict|content/.test(cs.contain)) setImp(a, 'contain', 'none', undo);
+        if (cs.willChange && /transform|filter|perspective|opacity/.test(cs.willChange)) setImp(a, 'will-change', 'auto', undo);
+        if (cs.opacity && cs.opacity !== '1') setImp(a, 'opacity', '1', undo);
+        if (cs.isolation === 'isolate') setImp(a, 'isolation', 'auto', undo);
+        if (cs.position !== 'static' && cs.zIndex !== 'auto') setImp(a, 'z-index', '2147483645', undo);
+      } catch (e) {}
+    }
+    COVER = { el: el, undo: undo, info: '' };
+    try { el.focus(); } catch (e) {}
+    try { el.contentWindow.focus(); } catch (e) {}
+    // verify: the rectangle matches the viewport and nothing of the page is drawn above the iframe
+    try {
+      var r = el.getBoundingClientRect(), hit = D.elementFromPoint(Math.floor(G.innerWidth / 2), Math.floor(G.innerHeight / 2));
+      COVER.info = Math.round(r.width) + 'x' + Math.round(r.height) + '+' + Math.round(r.left) + ',' + Math.round(r.top) +
+        ' viewport ' + G.innerWidth + 'x' + G.innerHeight + ' top-hit=' + (hit === el ? 'iframe' : hit ? hit.tagName : 'none');
+      log('frame cover', COVER.info);
+    } catch (e) {}
+  }
+
+  function uncoverFrame() {
+    var c = COVER;
+    COVER = null;
+    if (!c) return;
+    for (var i = c.undo.length - 1; i >= 0; i--) { try { c.undo[i](); } catch (e) {} }
+    try { G.focus(); } catch (e) {}
+  }
+
+  // ---- top frame side ----
+  function frameStart(tok) {
+    var t = frameTarget(OV.item);
+    if (!t) { engineFail('frame', ENG_WHY.frame(), tok, true, 'unavailable'); return; }
+    coverFrame(t.el);
+    var fp = OV.fp = { id: 'fp' + tok + Math.random().toString(36).slice(2, 6), tok: tok, win: t.win, el: t.el, origin: t.origin, href: '',
+      acked: false, st: null, lastAt: Date.now(), posAt: 0, confirmed: false, closing: false, timer: null };
+    var sub = lsGet('feng', {})[loc.hostname];
+    postTo(t.win, {
+      type: 'fp-open', id: fp.id, url: OV.cur.url, title: itemTitle(OV.item),
+      list: OV.list ? plainTree(OV.list) : null, leafPath: OV.leaf ? leafPath(OV.leaf) : null,
+      engine: sub === 'native' ? 'native' : 'hlsjs', auto: true, quality: SETTINGS.quality,
+      start: OV.resumeAt || 0, startKey: OV.cur.key
+    }, t.origin);
+    setMsg('Opening the player inside the video frame (' + t.origin + ')...', true);
+    fp.timer = setTimeout(function () {
+      if (OV && OV.engTok === tok && OV.fp === fp && !fp.acked) {
+        engineFail('frame', 'the iframe (' + t.origin + ') did not answer within ' + Math.round(CFG.frameAckMs / 1000) +
+          ' s: module script not injected there?', tok, true, 'no answer');
+      }
+    }, CFG.frameAckMs);
+  }
+
+  // Called from stopEngine(): the iframe goes back to its normal place and its player is closed.
+  function frameStop() {
+    var fp = OV && OV.fp;
+    if (!fp) return;
+    OV.fp = null;
+    clearTimeout(fp.timer);
+    if (fp.st) FPLAST = { st: fp.st, origin: fp.origin };
+    if (!fp.closing) postTo(fp.win, { type: 'fp-close', id: fp.id }, fp.origin);
+    uncoverFrame();
+  }
+
+  function frameTick(now) {
+    var fp = OV.fp;
+    if (fp && fp.acked && now - fp.lastAt > CFG.frameDeadMs) {
+      engineFail('frame', 'the iframe stopped reporting for ' + Math.round((now - fp.lastAt) / 1000) + ' s', fp.tok, false, 'frame died');
+    }
+  }
+
+  // Remote keys reach the top document (or the iframe, when it has focus). Top forwards them to the player.
+  function frameKey(e, kc) {
+    var fp = OV.fp, rep = !!e.repeat;
+    if (!fp || !fp.acked || Date.now() - fp.lastAt > CFG.frameDeadMs) {
+      if ((kc === K.BACK || kc === K.ESC || kc === K.STOP) && !rep) closePlayer();   // iframe not reachable: Back cancels
+      return;
+    }
+    postTo(fp.win, { type: 'fkey', id: fp.id, keyCode: kc, repeat: rep }, fp.origin);
+  }
+
+  function frameMessage(m, e) {
+    var fp = OV && OV.fp;
+    if (!fp || !e || e.source !== fp.win || m.id !== fp.id) return;
+    var now = Date.now();
+    fp.lastAt = now;
+    if (m.type === 'fp-ack') { fp.acked = true; setMsg(''); log('frame engine: the iframe took over the player'); return; }
+    if (m.type === 'fp-status') {
+      var st = m.st || {};
+      if (!fp.acked) { fp.acked = true; setMsg(''); }
+      fp.st = st;
+      fp.href = m.frame || fp.href;
+      if (st.results && typeof st.results === 'object') RES.fmap = st.results;
+      if (st.played && !OV.played) OV.played = true;
+      if (st.confirmed && !fp.confirmed) {
+        fp.confirmed = true;
+        var eng = lsGet('eng', {}), feng = lsGet('feng', {});
+        eng[loc.hostname] = 'frame';
+        if (st.engine) feng[loc.hostname] = st.engine;
+        lsSet('eng', eng);
+        lsSet('feng', feng);
+        log('engine remembered: frame /', st.engine);
+      }
+      if (st.key && st.t > 0 && now - fp.posAt > CFG.saveEveryMs) { fp.posAt = now; posStore(st.key, st.t, st.d); }
+      // The player moved to another episode by itself: keep this side's notion of "current" in step.
+      if (st.leaf && OV.list) {
+        var lf = leafAt(OV.list, st.leaf);
+        if (lf && lf !== OV.leaf) {
+          OV.leaf = lf;
+          OV.cur.url = OV.cur.master = lf.url;
+          OV.cur.title = leafTitle(lf);
+          OV.cur.key = streamKey(lf.url);
+          OV.cur.chosen = null;
+          OV.cur.variants = [];
+          var last = lsGet('last', {});
+          last[listKey(OV.list)] = streamKey(lf.url);
+          lsSet('last', last);
+        }
+      }
+      return;
+    }
+    if (m.type === 'fp-closed') {
+      fp.closing = true;
+      if (m.key && m.t > 0) posStore(m.key, m.t, m.d);
+      if (m.results && typeof m.results === 'object') RES.fmap = m.results;
+      log('frame engine: the player in the iframe was closed');
+      closePlayer();
+      return;
+    }
+    if (m.type === 'fp-fail') {
+      fp.closing = true;   // the iframe already closed its player
+      if (m.results && typeof m.results === 'object') RES.fmap = m.results;
+      if (m.manual) { OV.manual = true; OV.auto = false; }
+      engineFail('frame', String(m.reason || 'frame player failed'), fp.tok, true, m.manual ? 'switched' : null);
+    }
+  }
+
+  // ---- iframe side ----
+  function fpOpen(m, e) {
+    if (typeof m.url !== 'string' || !/^https?:\/\//i.test(m.url) || typeof m.id !== 'string') return;
+    if (OV) { if (FP) FP.exit = { kind: 'closed', byTop: true }; closePlayer(); }
+    FP = null;
+    FP = {
+      id: m.id, title: String(m.title || '').slice(0, 200), engines: m.engine === 'native' ? ['native', 'hlsjs'] : ['hlsjs', 'native'],
+      auto: m.auto !== false, quality: typeof m.quality === 'string' ? m.quality : 'best',
+      start: +m.start > 0 ? +m.start : 0, startKey: String(m.startKey || ''), timer: null, exit: null, released: false
+    };
+    sendTop({ type: 'fp-ack', id: FP.id });
+    log('frame player requested by the top frame', m.url);
+    try {
+      var tree = Array.isArray(m.list) && m.list.length ? m.list : null;
+      var it = { url: m.url, alt: [], list: tree, root: null, start: null, hint: null, ts: Date.now() };
+      if (tree) { it.root = { title: '', children: tree, parent: null, isRoot: true }; linkTree(tree, it.root); }
+      openPlayer(it, tree ? leafAt(tree, m.leafPath) : null);
+    } catch (x) { err('frame player', x); }
+    if (!OV) {
+      var id = FP.id;
+      FP = null;
+      sendTop({ type: 'fp-fail', id: id, reason: 'the iframe could not create the player' + (ERRS.length ? ': ' + ERRS[ERRS.length - 1] : ''), results: RES.map });
+      return;
+    }
+    FP.timer = setInterval(fpReport, CFG.frameStatusMs);
+    fpReport();
+  }
+
+  function fpKey(e, kc) {
+    if (kc === K.RED || kc === K.ZERO) {   // the debug panel lives in the top frame
+      swallow(e);
+      if (!e.repeat) sendTop({ type: 'key', keyCode: K.RED, repeat: false });
+      return;
+    }
+    overlayKey(e, kc);
+  }
+
+  function fpReport() {
+    if (!FP || !OV) return;
+    var v = OV.v, cur = OV.cur, st = {};
+    st.engine = OV.engine;
+    st.auto = !!OV.auto;
+    st.played = !!OV.played;
+    st.confirmed = !!OV.confirmed;
+    st.t = isFinite(v.currentTime) ? Math.round(v.currentTime * 10) / 10 : 0;
+    st.d = isFinite(v.duration) ? Math.floor(v.duration) : 0;
+    st.paused = !!v.paused;
+    st.rs = v.readyState;
+    st.w = v.videoWidth || 0;
+    st.h = v.videoHeight || 0;
+    try { var qd = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality(); if (qd) { st.dec = qd.totalVideoFrames; st.drop = qd.droppedVideoFrames; } } catch (x) {}
+    st.err = v.error ? v.error.code : 0;
+    st.key = cur ? cur.key : '';
+    st.leaf = OV.leaf ? leafPath(OV.leaf) : null;
+    var vq = cur && cur.variants.length ? cur.variants[cur.vIdx] : null;
+    st.ql = vq ? vq.label + ' ' + (cur.vIdx + 1) + '/' + cur.variants.length : 'single';
+    st.src = cur ? (cur.chosen || cur.url) : '';
+    st.note = cur ? cur.note : '';
+    var mg = OV.el.querySelector('.msg');
+    st.msg = mg && mg.style.display !== 'none' ? mg.textContent.slice(0, 220) : '';
+    st.stuck = !!OV.stuck;
+    st.hls = HLS.state;
+    st.results = RES.map;
+    st.log = LOG.slice(-4).map(function (x) { return x.slice(0, 150); });
+    sendTop({ type: 'fp-status', id: FP.id, st: st });
+  }
+
+  // Once our player runs, the site's own player in this iframe is silenced for good: no decoder is held,
+  // no second hls.js keeps fetching. (Until then it is only paused, muted and hidden.)
+  function fpReleasePage() {
+    if (!FP || FP.released) return;
+    FP.released = true;
+    var els, n = 0;
+    try { els = D.querySelectorAll('video,audio'); } catch (e) { return; }
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      try {
+        el.pause();
+        el.muted = true;
+        if (el.getAttribute('src') || el.currentSrc) { el.removeAttribute('src'); el.load(); n++; }
+      } catch (e) {}
+    }
+    log('frame player: released ' + n + ' media element(s) of the page player');
+  }
+
+  // Auto mode and every in-frame engine failed: hand the stream back to the top frame's next engine.
+  function fpGiveUp(why) {
+    if (!FP) return;
+    FP.exit = { kind: 'fail', reason: 'in-frame engines failed: ' + why };
+    closePlayer();
+  }
+
+  function fpHandover() {
+    if (!FP) return;
+    FP.exit = { kind: 'fail', reason: 'switched by the user to the top frame engines', manual: true };
+    closePlayer();
+  }
+
+  // The player is gone: tell the top frame (position for resume, or "failed" so it can try its next engine).
+  function fpDone(info) {
+    var fp = FP;
+    FP = null;
+    if (!fp) return;
+    clearInterval(fp.timer);
+    var ex = fp.exit || { kind: 'closed' };
+    if (ex.byTop) return;
+    var msg = {
+      id: fp.id, key: info && info.key || '', t: info && isFinite(info.t) ? info.t : 0, d: info && isFinite(info.d) ? info.d : 0, results: RES.map
+    };
+    if (ex.kind === 'fail') { msg.type = 'fp-fail'; msg.reason = ex.reason; msg.manual = !!ex.manual; } else msg.type = 'fp-closed';
+    sendTop(msg);
+  }
+
+  // ---------------------------------------------------------------------
+  // Test streams (Yellow menu): does native HLS / hls.js (MSE) work at all in this webview?
+  // Plays a public, CORS-enabled test stream in the top page, first natively, then through hls.js.
+  // ---------------------------------------------------------------------
+  var TEST = { running: false, id: 0, res: {}, order: [], abort: null, box: null, at: 0 };
+
+  function testSet(k, text) {
+    if (!(k in TEST.res)) TEST.order.push(k);
+    TEST.res[k] = text;
+    renderDebug();
+  }
+
+  function testPlay(mode, id) {
+    return new Promise(function (resolve) {
+      var box = TEST.box, old = box.querySelector('video'), cap = box.querySelector('div'), v = D.createElement('video');
+      v.setAttribute('playsinline', '');
+      box.replaceChild(v, old);
+      ownVideo = v;
+      var url = CFG.testUrl, h = null, done = false, t0 = Date.now(), lastT = -1, lastAt = t0, moved = 0;
+      var recovered = false, stallT = -1, mutedNote = '', iv = null;
+      var finish = function (txt) {
+        if (done) return;
+        done = true;
+        clearInterval(iv);
+        if (h) { try { h.destroy(); } catch (e) {} ownActive = false; }
+        try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
+        resolve(txt);
+      };
+      TEST.abort = function () { finish('aborted (Back)'); };
+      var dec = function () {
+        try { var qd = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality(); if (qd) return qd.totalVideoFrames + '/' + qd.droppedVideoFrames; } catch (e) {}
+        return '?';
+      };
+      v.addEventListener('error', function () {
+        var e = v.error;
+        if (e && (mode === 'native' || h)) finish('error ' + e.code + ' ' + (MEDIA_ERR[e.code] || '') + (e.message ? ' (' + e.message + ')' : ''));
+      });
+      var go = function () {
+        var p;
+        try { p = v.play(); } catch (e) { p = null; }
+        if (p && p.catch) p.catch(function (e) {
+          if (done) return;
+          if (e && e.name === 'NotAllowedError') { v.muted = true; mutedNote = ' (muted: autoplay policy)'; try { v.play().catch(function () {}); } catch (x) {} }
+          else if (!e || e.name !== 'AbortError') log('test play() rejected', String(e));
+        });
+      };
+      iv = setInterval(function () {
+        if (id !== TEST.id) { finish('aborted'); return; }
+        var now = Date.now(), t = v.currentTime;
+        cap.textContent = (mode === 'native' ? 'native' : 'hls.js') + '   t=' + t.toFixed(1) + '  readyState ' + v.readyState + '  ' + v.videoWidth + 'x' + v.videoHeight;
+        if (!v.paused && !v.seeking && v.readyState >= 2) {
+          if (Math.abs(t - lastT) > 0.01) { if (lastT >= 0 && t > lastT) moved++; lastT = t; lastAt = now; }
+        } else lastAt = now;
+        if (t >= 6 && moved >= 4) {
+          finish('plays: ' + v.videoWidth + 'x' + v.videoHeight + ', t=' + t.toFixed(1) + ' s, frames decoded/dropped ' + dec() +
+            (recovered && stallT >= 0 ? ', after stall@' + stallT.toFixed(1) + ' + recoverMediaError()' : '') + mutedNote);
+        } else if (!v.paused && v.readyState >= 3 && now - lastAt >= CFG.mseStallMs) {
+          if (mode === 'hlsjs' && h && !recovered) {
+            recovered = true;
+            stallT = t;
+            log('test: MSE stall at ' + t.toFixed(2) + ', trying recoverMediaError()');
+            hlsRecover(h, function () { return v; }, function () { return !done; });
+            lastAt = now;
+          } else {
+            finish('stall@' + t.toFixed(1) + (recovered ? ' (recoverMediaError() did not help)' : '') + ', readyState ' + v.readyState +
+              ', buffered to ' + bufferedEnd(v).toFixed(1) + ' s, frames decoded/dropped ' + dec());
+          }
+        } else if (now - t0 > 20000) {
+          finish('no progress after 20 s (t=' + t.toFixed(1) + ', readyState ' + v.readyState + ', networkState ' + v.networkState + ')' + mutedNote);
+        }
+      }, 250);
+      ownUrls[url] = 1;
+      if (mode === 'native') {
+        selfSet = true;
+        try { v.src = url; } finally { selfSet = false; }
+        try { v.load(); } catch (e) {}
+        go();
+      } else {
+        loadHls().then(function (Hls) {
+          if (done) return;
+          if (!Hls.isSupported()) { finish('MediaSource / MSE not supported'); return; }
+          ownActive = true;
+          h = new Hls(hlsConfig());
+          h.on(Hls.Events.ERROR, function (ev, d) {
+            if (done || !d) return;
+            if (!d.fatal) { log('test hls.js non-fatal', d.details); return; }
+            if (d.type === Hls.ErrorTypes.MEDIA_ERROR && !recovered) {
+              recovered = true;
+              stallT = v.currentTime;
+              hlsRecover(h, function () { return v; }, function () { return !done; });
+              return;
+            }
+            finish('hls.js ' + d.type + ' / ' + d.details + (d.response && d.response.code ? ' HTTP ' + d.response.code : ''));
+          });
+          h.on(Hls.Events.MANIFEST_PARSED, go);
+          h.attachMedia(v);
+          h.loadSource(url);
+          go();
+        }, function (e) { finish('hls.js failed to load: ' + errText(e)); });
+      }
+    });
+  }
+
+  function runTest() {
+    if (TEST.running || OV || !ensureHost()) return;
+    var id = ++TEST.id;
+    TEST.running = true;
+    TEST.res = {};
+    TEST.order = [];
+    TEST.at = Date.now();
+    var box = D.createElement('div');
+    box.className = 'tbox';
+    box.innerHTML = '<video playsinline></video><div></div>';
+    UI.root.appendChild(box);
+    TEST.box = box;
+    hideToast();
+    curHide();
+    badgeHide();
+    setQuiet(true);
+    if (!dbgOn) toggleDebug();
+    log('test streams: start', CFG.testUrl);
+    var finish = function () {
+      TEST.running = false;
+      TEST.abort = null;
+      try { box.parentNode.removeChild(box); } catch (e) {}
+      TEST.box = null;
+      ownVideo = null;
+      setQuiet(false);
+      curShow();
+      badgeShow(false);
+      lsSet('test', { at: Date.now(), res: TEST.res, order: TEST.order });
+      log('test streams: done', JSON.stringify(TEST.res).slice(0, 300));
+      renderDebug();
+    };
+    var steps = [['native', 'native'], ['hls.js', 'hlsjs']];
+    (function next(i) {
+      if (id !== TEST.id) return;
+      if (i >= steps.length || !TEST.running || (TEST.res.native && /^aborted/.test(TEST.res.native))) { finish(); return; }
+      testSet(steps[i][0], 'running...');
+      testPlay(steps[i][1], id).then(function (txt) { if (id !== TEST.id) return; testSet(steps[i][0], txt); next(i + 1); });
+    })(0);
+  }
+
+  // ---------------------------------------------------------------------
   // Debug panel (Red key / "0")
   // ---------------------------------------------------------------------
   var dbgOn = false, dbgTimer = null;
@@ -1968,7 +2586,7 @@
     L.push('TV Player ' + TBP_VERSION + '  mode=' + MODE + '  ' + loc.host + '  bookmarks: ' + BM.mode);
     L.push('UA: ' + navigator.userAgent);
     var wa = tryStr(function () { return typeof G.webapis; }), tz = tryStr(function () { return typeof G.tizen; });
-    L.push('webapis=' + wa + ' avplay=' + (avpApi() ? 'yes' : 'no') + ' tizen=' + tz + '  webapis.js: ' + cut(WEBAPIS.state, 90));
+    L.push('webapis=' + wa + ' avplay=' + (avpApi() ? 'yes' : 'no') + ' tizen=' + tz + (avpApi() ? '' : '   (AVPlay not reachable from a site-mod page; not used)'));
     if (wa !== 'undefined') {
       L.push('productinfo: model=' + tryStr(function () { return G.webapis.productinfo.getModel(); }) +
         ' real=' + tryStr(function () { return G.webapis.productinfo.getRealModel(); }) +
@@ -1983,24 +2601,52 @@
     S.items.slice(-3).forEach(function (it, i) {
       L.push(' #' + i + (it === S.cur ? '*' : ' ') + cut(it.url || '-', 105) + (it.list ? ' [list ' + countLeaves(it.list) + ']' : '') + (it.alt.length ? ' +' + it.alt.length + ' alt' : ''));
     });
+    var rl = resultsLine();
+    L.push('engines (this stream): ' + (rl || '-'));
     if (OV) {
       var v = OV.v, cur = OV.cur;
       var vq = cur && cur.variants.length ? cur.variants[cur.vIdx] : null;
-      L.push('PLAYER engine=' + (OV.engine ? ENG_LABEL[OV.engine] : '-') + (OV.auto ? '(auto)' : '(manual)') +
-        ' quality=' + (vq ? vq.label + ' ' + (cur.vIdx + 1) + '/' + cur.variants.length : 'single') + ' played=' + OV.played + ' ' + (cur ? cut(cur.note, 40) : ''));
-      L.push(' src: ' + cut((cur && cur.chosen) || '-', 140));
-      L.push(' ' + (v.videoWidth || 0) + 'x' + (v.videoHeight || 0) + ' readyState=' + v.readyState + ' t=' + fmtTime(v.currentTime) + '/' +
-        (isFinite(v.duration) ? fmtTime(v.duration) : '?') + ' paused=' + v.paused + ' networkState=' + v.networkState);
-      try { var qd = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality(); if (qd) L.push(' decoded=' + qd.totalVideoFrames + ' dropped=' + qd.droppedVideoFrames); } catch (e) {}
-      if (v.error) L.push(' ERROR code ' + v.error.code + ' ' + cut(v.error.message || '', 100));
+      var fs = OV.engine === 'frame' && OV.fp ? OV.fp.st : null;
+      if (OV.engine === 'frame') {
+        var fp = OV.fp;
+        L.push('PLAYER engine=frame' + (fs && fs.engine ? '>' + ENG_LABEL[fs.engine] : '') + (OV.auto ? '(auto)' : '(manual)') + ' iframe=' + (fp ? fp.origin + (fp.acked ? ' acked' : ' NOT acked yet') +
+          ' status ' + Math.round((Date.now() - fp.lastAt) / 100) / 10 + 's ago' : 'gone') + (fs ? ' played=' + fs.played : ''));
+        if (COVER) L.push(' cover: ' + COVER.info);
+        if (fs) {
+          L.push(' src: ' + cut(fs.src || '-', 140));
+          L.push(' ' + fs.w + 'x' + fs.h + ' readyState=' + fs.rs + ' t=' + fmtTime(fs.t) + '/' + (fs.d ? fmtTime(fs.d) : '?') + ' paused=' + fs.paused +
+            ' quality=' + fs.ql + (fs.dec != null ? ' decoded=' + fs.dec + ' dropped=' + fs.drop : '') + (fs.err ? ' ERROR code ' + fs.err : ''));
+          if (fs.msg) L.push(' frame msg: ' + cut(fs.msg.replace(/\s+/g, ' '), 150));
+          (fs.log || []).slice(-3).forEach(function (x) { L.push(' frame log: ' + cut(x, 140)); });
+        }
+      } else {
+        L.push('PLAYER engine=' + (OV.engine ? engLabel(OV.engine) : '-') + (OV.auto ? '(auto)' : '(manual)') +
+          ' quality=' + (vq ? vq.label + ' ' + (cur.vIdx + 1) + '/' + cur.variants.length : 'single') + ' played=' + OV.played + ' ' + (cur ? cut(cur.note, 40) : ''));
+        L.push(' src: ' + cut((cur && cur.chosen) || '-', 140));
+        L.push(' ' + (v.videoWidth || 0) + 'x' + (v.videoHeight || 0) + ' readyState=' + v.readyState + ' t=' + fmtTime(v.currentTime) + '/' +
+          (isFinite(v.duration) ? fmtTime(v.duration) : '?') + ' paused=' + v.paused + ' networkState=' + v.networkState);
+        try { var qd = v.getVideoPlaybackQuality && v.getVideoPlaybackQuality(); if (qd) L.push(' decoded=' + qd.totalVideoFrames + ' dropped=' + qd.droppedVideoFrames); } catch (e) {}
+        if (v.error) L.push(' ERROR code ' + v.error.code + ' ' + cut(v.error.message || '', 100));
+      }
+    } else if (FPLAST && FPLAST.st && FPLAST.st.log) {
+      L.push('last frame player (' + FPLAST.origin + '): ' + cut(FPLAST.st.log[FPLAST.st.log.length - 1] || '', 120));
+    }
+    var tl = TEST.order.length ? TEST : lsGet('test', null);
+    if (tl && tl.order && tl.order.length) {
+      var res = tl.res || {};
+      L.push('TEST STREAMS' + (TEST.running ? ' (running, Back aborts)' : TEST.order.length ? '' : ' (last run ' + new Date(tl.at).toLocaleString() + ')') + '  ' + cut(CFG.testUrl.replace(/^https:\/\//, ''), 50));
+      tl.order.forEach(function (k) { L.push(' ' + k + ': ' + cut(res[k] || '', 150)); });
     }
     if (KEYS_SEEN.length) L.push('keys: ' + KEYS_SEEN.slice(-12).join(' '));
-    var errs = ERRS.concat(S.frameErrs).slice(-10);
+    var errs = ERRS.concat(S.frameErrs).slice(-7);
     L.push('errors (' + errs.length + '):' + (errs.length ? '' : ' none'));
     errs.forEach(function (x) { L.push(' ! ' + cut(x, 150)); });
-    if (PAGE_ERRS.n) L.push('page script errors: ' + PAGE_ERRS.n + ' last: ' + cut(PAGE_ERRS.last, 110));
+    if (PAGE_ERRS.n) {
+      L.push('page script errors (not ours): ' + PAGE_ERRS.n);
+      PAGE_ERRS.list.slice(-3).forEach(function (x) { L.push(' ~ ' + cut(x, 160)); });
+    }
     L.push('log:');
-    LOG.slice(-7).forEach(function (x) { L.push(' ' + cut(x, 150)); });
+    LOG.slice(-6).forEach(function (x) { L.push(' ' + cut(x, 150)); });
     UI.dbg.textContent = L.join('\n');
   }
 
@@ -2536,7 +3182,7 @@
   // Quick menu (Yellow outside the player)
   // ---------------------------------------------------------------------
   var MENU = null;
-  var ENGINE_OPTS = ['auto', 'native', 'avplay', 'hlsjs'];
+  function engineOpts() { return ['auto', 'frame', 'native'].concat(avpApi() ? ['avplay'] : [], ['hlsjs']); }
   var QUALITY_OPTS = ['best', '1080', '720', '480', 'master'];
   var QUALITY_LABEL = { best: 'Best', '1080': '1080p', '720': '720p', '480': '480p', master: 'Auto (master)' };
 
@@ -2581,10 +3227,11 @@
     var nStreams = S.items.length, nMarks = m.marks ? m.marks.length : '...';
     return [
       { id: 'mode', label: 'Navigation mode', value: MODE === 'mouse' ? 'Mouse' : MODE === 'link' ? 'Links' : 'Off (page keys)', opt: true },
-      { id: 'engine', label: 'Player engine', value: SETTINGS.engine === 'auto' ? 'Auto' : ENG_LABEL[SETTINGS.engine] || SETTINGS.engine, opt: true },
+      { id: 'engine', label: 'Player engine', value: SETTINGS.engine === 'auto' ? 'Auto' : SETTINGS.engine === 'hlsjs' ? 'hls.js (top page)' : ENG_LABEL[SETTINGS.engine] || SETTINGS.engine, opt: true },
       { id: 'quality', label: 'Quality', value: QUALITY_LABEL[SETTINGS.quality] || SETTINGS.quality, opt: true },
       { id: 'debug', label: 'Debug panel', value: dbgOn ? 'On' : 'Off', opt: true },
       { id: 'play', label: 'Play captured stream', value: nStreams ? nStreams + ' found' : 'none yet', disabled: !nStreams },
+      { id: 'test', label: 'Test streams (diagnostics)', value: TEST.running ? 'running' : TEST.order.length ? 'see debug panel' : '' },
       { id: 'bmadd', label: 'Add this page to bookmarks' },
       { id: 'bmlist', label: 'Bookmarks', value: String(nMarks) },
       { id: 'home', label: 'Home (start page)' },
@@ -2631,7 +3278,7 @@
   function cycleOpt(id, d) {
     var L, i;
     if (id === 'mode') { L = ['mouse', 'link', 'off']; setMode(L[(L.indexOf(MODE) + d + L.length) % L.length], true); }
-    else if (id === 'engine') { i = ENGINE_OPTS.indexOf(SETTINGS.engine); SETTINGS.engine = ENGINE_OPTS[(i + d + ENGINE_OPTS.length) % ENGINE_OPTS.length]; saveSettings(); }
+    else if (id === 'engine') { L = engineOpts(); i = L.indexOf(SETTINGS.engine); SETTINGS.engine = L[(i + d + L.length) % L.length]; saveSettings(); }
     else if (id === 'quality') { i = QUALITY_OPTS.indexOf(SETTINGS.quality); SETTINGS.quality = QUALITY_OPTS[(i + d + QUALITY_OPTS.length) % QUALITY_OPTS.length]; saveSettings(); }
     else if (id === 'debug') toggleDebug();
   }
@@ -2665,6 +3312,7 @@
     if (m.view === 'marks') { if (r.url) { closeMenu(); loc.href = r.url; } return; }
     switch (r.id) {
       case 'mode': case 'engine': case 'quality': case 'debug': cycleOpt(r.id, 1); renderMenu(); break;
+      case 'test': closeMenu(); runTest(); break;
       case 'play': m.view = 'streams'; m.subIdx = Math.max(0, S.items.indexOf(S.cur)); renderMenu(); break;
       case 'bmadd': addBookmark(); break;
       case 'bmlist':
@@ -2784,6 +3432,12 @@
       return;
     }
 
+    if (TEST.running && (kc === K.BACK || kc === K.ESC || kc === K.STOP)) {
+      swallow(e);
+      if (!e.repeat && TEST.abort) TEST.abort();
+      return;
+    }
+
     if (OV) { overlayKey(e, kc); return; }
 
     if (kc === K.BLUE) { swallow(e); if (!e.repeat) openPlayer(); return; }
@@ -2838,6 +3492,7 @@
 
   function overlayKey(e, kc) {
     swallow(e);
+    if (OV.engine === 'frame') { frameKey(e, kc); return; }
     var rep = !!e.repeat;
     OV.repeat = rep ? OV.repeat + 1 : 0;
     var accel = rep ? Math.min(6, 1 + Math.floor(OV.repeat / 4)) : 1;
@@ -2910,6 +3565,7 @@
   function onKeyDown(e) {
     try {
       if (IS_TOP) { onKey(e, false); return; }
+      if (FP && OV) { fpKey(e, keyCodeOf(e)); return; }   // this frame runs the player: keys are handled here
       // Frames: forward the keys the top frame cares about.
       var kc = keyCodeOf(e);
       if (quietOn) { sendTop({ type: 'key', keyCode: kc, repeat: !!e.repeat }); swallow(e); return; }
@@ -2938,7 +3594,7 @@
 
   function onKeyOther(e) {
     // While the overlay is open the page must not see any key traffic.
-    if (IS_TOP && OV) swallow(e);
+    if ((IS_TOP || FP) && OV) swallow(e);
   }
 
   // ---------------------------------------------------------------------
@@ -2952,7 +3608,7 @@
         if (!e.source || e.source === G) return;
         // A frame that just started learns the navigation mode (keys are forwarded in mouse mode).
         if (m.type === 'hello') { try { e.source.postMessage({ tbp: 1, type: 'mode', mouse: MODE === 'mouse' }, '*'); } catch (x) {} }
-        onTopMessage(m);
+        onTopMessage(m, e);
         return;
       }
       var fromParent = e.source === G.parent, fromTop = false;
@@ -2967,6 +3623,9 @@
           if (isFinite(m.x) && isFinite(m.y) && isFinite(m.dy) && !ptrScroll(+m.x, +m.y, +m.dy)) sendTop({ type: 'noscroll', dy: +m.dy });
           break;
         case 'leave': hoverTo(null, 0, 0); fwdLeave(); break;
+        case 'fp-open': fpOpen(m, e); break;
+        case 'fkey': if (FP && OV && m.id === FP.id) fpKey(fakeKey(+m.keyCode, !!m.repeat), +m.keyCode); break;
+        case 'fp-close': if (FP && m.id === FP.id) { FP.exit = { kind: 'closed', byTop: true }; closePlayer(); } break;
       }
     } catch (x) { err('message', x); }
   }
@@ -2992,12 +3651,19 @@
     // cross-origin frame). They are only counted, not reported as module errors.
     G.addEventListener('error', function (ev) {
       var msg = String(ev.message || (ev.error && ev.error.message) || 'error');
-      if (ev.filename && !/(?:^|\/)tbp\.js(?:[?#]|$)/.test(ev.filename)) {
+      var stack = ev.error && ev.error.stack ? String(ev.error.stack) : '';
+      var fromPage = ev.filename && !/(?:^|\/)tbp\.js(?:[?#]|$)/.test(ev.filename);
+      if (fromPage || (!ev.filename && /^(?:Uncaught )?Script error\.?$/.test(msg))) {
+        // Thrown by a page script. When a frame of this script is on its call stack, one of our synthetic
+        // events (pointer / hover / click) ran the site's handler: say so, it narrows the cause down.
+        var tb = /tbp\.js:(\d+)/.exec(stack);
+        var where = String(ev.filename || 'cross-origin script').replace(/^https?:\/\//, '').slice(0, 44) + ':' + (ev.lineno || 0) + ':' + (ev.colno || 0);
         PAGE_ERRS.n++;
-        PAGE_ERRS.last = msg.slice(0, 90) + ' @' + String(ev.filename).replace(/^https?:\/\//, '').slice(0, 40) + ':' + (ev.lineno || 0);
+        PAGE_ERRS.last = msg.slice(0, 90) + ' @' + where + (tb ? ' [run from tbp.js:' + tb[1] + ']' : '');
+        if (PAGE_ERRS.list.length < 4 && PAGE_ERRS.list.indexOf(PAGE_ERRS.last) < 0) PAGE_ERRS.list.push(PAGE_ERRS.last);
         return;
       }
-      pushErr('window.onerror: ' + msg);
+      pushErr('window.onerror: ' + msg + (/tbp\.js/.test(stack) ? ' @' + (/tbp\.js:\d+:\d+/.exec(stack) || [''])[0] : ''));
     });
     G.addEventListener('unhandledrejection', function (ev) {
       var r = ev.reason;
