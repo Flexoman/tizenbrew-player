@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TV Player - test page</title>
+<style>
+  html, body { margin: 0; background: #14161a; color: #eee; font-family: Arial, Helvetica, sans-serif; }
+  body { padding: 40px 60px; font-size: 26px; line-height: 1.5; }
+  h1 { font-size: 40px; }
+  a { color: #7cc4ff; }
+  a:focus { outline: 4px solid #ffb300; }
+  code { color: #ffb300; }
+</style>
+</head>
+<body>
+<h1>TV Player - test page</h1>
+<p>This page carries a Playerjs-style config with a small playlist. TV Player should show the amber "play in TV player"
+toast within a second or two. Press <b>OK</b> (or Blue) and pick an episode with the arrow keys.</p>
+<p>Episode 1 and 2 are HLS streams with several variants (the highest one is chosen), episode 3 is a plain MP4.</p>
+<p><a href="index.html">Back to the start page</a> &nbsp; <a href="https://github.com/Flexoman/tizenbrew-player">Project on GitHub</a></p>
+
+<script>
+// Not executed as a real player: TV Player reads the config text like it does for a real embed.
+var demoConfig = {
+  id: "demo",
+  file: '[{"title":"Season 1","folder":[{"title":"Episode 1 (HLS, Apple bipbop)","file":"https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_ts/master.m3u8"},{"title":"Episode 2 (HLS, Apple 4x3)","file":"https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_4x3/bipbop_4x3_variant.m3u8"},{"title":"Episode 3 (MP4)","file":"https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4"}]}]'
+};
+</script>
+</body>
+</html>

@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TV Player - start page</title>
+<style>
+  html, body { margin: 0; background: #14161a; color: #eee; font-family: Arial, Helvetica, sans-serif; }
+  body { padding: 40px 60px; }
+  h1 { font-size: 44px; margin: 0 0 6px; }
+  .status { font-size: 22px; margin-bottom: 36px; color: #9a9; }
+  .status.bad { color: #f77; }
+  h2 { font-size: 28px; color: #ffb300; margin: 34px 0 16px; font-weight: normal; }
+  .tiles { display: flex; flex-wrap: wrap; }
+  .item { display: flex; align-items: stretch; margin: 0 24px 24px 0; }
+  a.tile { display: flex; flex-direction: column; justify-content: center; width: 340px; height: 150px; padding: 0 24px; background: #23272f; border-radius: 14px; color: #fff; text-decoration: none; }
+  a.tile b { font-size: 34px; }
+  a.tile span { font-size: 20px; color: #999; margin-top: 8px; word-break: break-all; }
+  button, input { font-size: 28px; padding: 16px 22px; border-radius: 12px; border: 3px solid #333; background: #23272f; color: #fff; }
+  input { width: 720px; margin-right: 18px; }
+  button.x { margin-left: 8px; padding: 0 20px; font-size: 30px; }
+  a.tile:focus, button:focus, input:focus { outline: 4px solid #ffb300; }
+  .keys { font-size: 22px; line-height: 1.7; color: #bbb; }
+  .keys b { color: #fff; }
+</style>
+</head>
+<body>
+<h1>TV Player</h1>
+<div id="status" class="status"></div>
+
+<h2>Sites</h2>
+<div class="tiles" id="tiles">
+  <div class="item"><a class="tile" href="https://uakino.best/"><b>UAKino</b><span>uakino.best</span></a></div>
+  <div class="item"><a class="tile" href="test.html"><b>Test player</b><span>playlist demo, no site needed</span></a></div>
+</div>
+<div class="tiles" id="custom"></div>
+
+<h2>Open any address</h2>
+<div>
+  <input id="url" type="text" placeholder="example.com/movie" autocomplete="off" autocapitalize="none">
+  <button id="go">Open</button>
+  <button id="save">Save as tile</button>
+</div>
+
+<h2>Keys</h2>
+<div class="keys">
+  <b>Arrows</b> move focus, <b>OK</b> clicks, <b>Back</b> goes back.<br>
+  <b>OK</b> while the amber toast "play in TV player" is visible, or <b>Blue</b> at any time: open the native player.<br>
+  In the player: <b>OK</b> play/pause, <b>Left/Right</b> 10 s, <b>Up/Down</b> 1 min, <b>Green</b> episode list, <b>Yellow</b> quality, <b>Back</b> close.<br>
+  <b>Yellow</b> on a page: toggle D-pad navigation. <b>Red</b> (or 0): debug panel.
+</div>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var status = $('status');
+  function paintStatus() {
+    var v = window.__tbp;
+    if (v) { status.textContent = 'Module active, version ' + v + '.'; status.className = 'status'; }
+    else { status.textContent = 'Module script not detected. Open this page through TizenBrew (module Flexoman/tizenbrew-player).'; status.className = 'status bad'; }
+  }
+  paintStatus();
+  // The module script is injected shortly after the page starts loading.
+  var polls = 0;
+  var pollTimer = setInterval(function () {
+    paintStatus();
+    if (window.__tbp || ++polls > 15) clearInterval(pollTimer);
+  }, 700);
+
+  function normalise(s) {
+    s = (s || '').replace(/^\s+|\s+$/g, '');
+    if (!s) return '';
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = 'https://' + s;
+    return s;
+  }
+  function load() { try { return JSON.parse(localStorage.getItem('tbp.sites') || '[]'); } catch (e) { return []; } }
+  function store(list) { try { localStorage.setItem('tbp.sites', JSON.stringify(list)); } catch (e) {} }
+
+  function render() {
+    var box = $('custom');
+    box.innerHTML = '';
+    load().forEach(function (site, i) {
+      var item = document.createElement('div');
+      item.className = 'item';
+      var a = document.createElement('a');
+      a.className = 'tile';
+      a.href = site.url;
+      var b = document.createElement('b');
+      b.textContent = site.title;
+      var sp = document.createElement('span');
+      sp.textContent = site.url;
+      a.appendChild(b);
+      a.appendChild(sp);
+      var x = document.createElement('button');
+      x.className = 'x';
+      x.textContent = '\u00D7';
+      x.title = 'Remove';
+      x.addEventListener('click', function () {
+        var l = load();
+        l.splice(i, 1);
+        store(l);
+        render();
+      });
+      item.appendChild(a);
+      item.appendChild(x);
+      box.appendChild(item);
+    });
+  }
+
+  function go() {
+    var u = normalise($('url').value);
+    if (u) location.href = u;
+  }
+  $('go').addEventListener('click', go);
+  $('url').addEventListener('keydown', function (e) { if (e.keyCode === 13) go(); });
+  $('save').addEventListener('click', function () {
+    var u = normalise($('url').value);
+    if (!u) return;
+    var host = u.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split('/')[0];
+    var l = load();
+    l.push({ title: host, url: u });
+    store(l);
+    $('url').value = '';
+    render();
+  });
+  render();
+})();
+</script>
+</body>
+</html>

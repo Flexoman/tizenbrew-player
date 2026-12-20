@@ -1,0 +1,30 @@
+{
+  "name": "tizenbrew-player",
+  "version": "0.1.0",
+  "appName": "TV Player",
+  "description": "D-pad browsing plus a native HLS player for sites with embedded players (Playerjs, hls.js, ...). Fixes frozen web players on Samsung Tizen TVs.",
+  "packageType": "mods",
+  "websiteURL": "https://flexoman.github.io/tizenbrew-player/",
+  "main": "tbp.js",
+  "keys": [
+    "MediaPlayPause",
+    "MediaPlay",
+    "MediaPause",
+    "MediaStop",
+    "MediaFastForward",
+    "MediaRewind",
+    "MediaTrackNext",
+    "MediaTrackPrevious",
+    "ColorF0Red",
+    "ColorF1Green",
+    "ColorF2Yellow",
+    "ColorF3Blue"
+  ],
+  "author": "Flexoman",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Flexoman/tizenbrew-player.git"
+  },
+  "homepage": "https://github.com/Flexoman/tizenbrew-player#readme"
+}
